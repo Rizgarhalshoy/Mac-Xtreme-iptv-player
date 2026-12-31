@@ -1,0 +1,6 @@
+{
+  "name": "Mac & Xtreme Iptv player",
+  "description": "Smart IPTV & STB player supporting all Stalker Portal (MAC), Xtream Codes, M3U playlists, and 4K UHD streaming with Kurdish (Sorani) and English UI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

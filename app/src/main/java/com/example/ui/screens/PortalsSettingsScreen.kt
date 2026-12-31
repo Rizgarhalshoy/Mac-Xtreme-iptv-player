@@ -1,0 +1,697 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.local.AppPreferences
+import com.example.data.local.AspectRatioMode
+import com.example.data.local.BufferProfile
+import com.example.data.local.PortalEntity
+import com.example.data.local.PortalType
+import com.example.localization.AppLanguage
+import com.example.localization.LocalAppStrings
+import com.example.ui.components.PinDialog
+import com.example.ui.components.PortalTypeBadge
+import com.example.ui.components.QualityBadge
+import com.example.ui.theme.AccentTheme
+import com.example.ui.theme.ErrorRose
+import com.example.ui.theme.MonoFamily
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.ObsidianBorder
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.ObsidianSurfaceElevated
+import com.example.ui.theme.OnlineEmerald
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.TextTertiary
+
+@Composable
+fun PortalsSettingsScreen(
+    preferences: AppPreferences,
+    portals: List<PortalEntity>,
+    activePortal: PortalEntity?,
+    onBack: () -> Unit,
+    onSelectLanguage: (AppLanguage) -> Unit,
+    onAddPortal: (PortalType) -> Unit,
+    onEditPortal: (PortalEntity) -> Unit,
+    onSwitchPortal: (Long) -> Unit,
+    onSyncPortal: (PortalEntity) -> Unit,
+    onDeletePortal: (PortalEntity) -> Unit,
+    onSelectAccentTheme: (AccentTheme) -> Unit,
+    onSelectAspectRatio: (AspectRatioMode) -> Unit,
+    onSelectBufferProfile: (BufferProfile) -> Unit,
+    onToggleExternalPlayer: (Boolean) -> Unit,
+    onToggleAutoPlayLast: (Boolean) -> Unit,
+    onToggleCompactMode: (Boolean) -> Unit,
+    onSaveUserAgent: (String) -> Unit,
+    onSetParentalPin: (String, Boolean) -> Unit,
+    onToggleParental: (Boolean) -> Unit,
+    onClearHistory: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val strings = LocalAppStrings.current
+    val context = LocalContext.current
+
+    var portalToDelete by remember { mutableStateOf<PortalEntity?>(null) }
+    var showPinSetupDialog by remember { mutableStateOf(false) }
+    var showClearHistoryConfirm by remember { mutableStateOf(false) }
+    var userAgentDraft by remember(preferences.userAgent) { mutableStateOf(preferences.userAgent) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        // Top App Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = strings.back,
+                    tint = TextPrimary,
+                )
+            }
+            Text(
+                text = strings.settings,
+                style = MaterialTheme.typography.headlineMedium,
+                color = TextPrimary,
+            )
+        }
+
+        LazyColumn(
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            // Language Section
+            item {
+                SettingsSectionCard(title = strings.languageSection) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Language,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Column {
+                            Text(strings.languageTitle, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                            Text(strings.languageSubtitle, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        AppLanguage.entries.forEach { lang ->
+                            val selected = preferences.language == lang
+                            Surface(
+                                onClick = { onSelectLanguage(lang) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f) else ObsidianBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary else ObsidianBorder,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_lang_${lang.code}"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Text(
+                                        text = lang.nativeLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else TextPrimary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Portals Section
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(strings.portalsSection, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                    Button(
+                        onClick = { onAddPortal(PortalType.STALKER) },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("settings_add_portal_button"),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.addPortal)
+                    }
+                }
+            }
+
+            items(portals, key = { it.id }) { portal ->
+                val isCurrent = activePortal?.id == portal.id
+                PortalItemCard(
+                    portal = portal,
+                    isActive = isCurrent,
+                    onSelect = { onSwitchPortal(portal.id) },
+                    onSync = { onSyncPortal(portal) },
+                    onEdit = { onEditPortal(portal) },
+                    onDelete = { portalToDelete = portal },
+                )
+            }
+
+            // Appearance Section
+            item {
+                SettingsSectionCard(title = strings.appearanceSection) {
+                    Text(strings.accentColorTitle, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        AccentTheme.entries.forEach { theme ->
+                            val selected = preferences.accentTheme == theme
+                            val label = when (theme) {
+                                AccentTheme.CYAN_SKY -> strings.accentCyan
+                                AccentTheme.ELECTRIC_INDIGO -> strings.accentIndigo
+                                AccentTheme.EMERALD_WAVE -> strings.accentEmerald
+                                AccentTheme.AMBER_GOLD -> strings.accentAmber
+                            }
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .clickable { onSelectAccentTheme(theme) }
+                                    .padding(4.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(theme.primary)
+                                        .border(
+                                            width = if (selected) 3.dp else 1.dp,
+                                            color = if (selected) TextPrimary else ObsidianBorder,
+                                            shape = CircleShape,
+                                        )
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = label.take(7),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) theme.primary else TextSecondary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    SettingsToggleRow(
+                        title = strings.compactModeTitle,
+                        subtitle = strings.compactModeDesc,
+                        checked = preferences.compactMode,
+                        onCheckedChange = onToggleCompactMode,
+                    )
+                }
+            }
+
+            // Playback Section
+            item {
+                SettingsSectionCard(title = strings.playbackSection) {
+                    Text(strings.defaultAspectRatio, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val ratios = listOf(
+                            AspectRatioMode.FIT to strings.aspectFit,
+                            AspectRatioMode.FILL to strings.aspectFill,
+                            AspectRatioMode.ZOOM to strings.aspectZoom,
+                            AspectRatioMode.RATIO_16_9 to strings.aspect16_9,
+                            AspectRatioMode.RATIO_4_3 to strings.aspect4_3,
+                        )
+                        ratios.forEach { (mode, label) ->
+                            FilterChip(
+                                selected = preferences.aspectRatioMode == mode,
+                                onClick = { onSelectAspectRatio(mode) },
+                                label = { Text(label, maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                    containerColor = ObsidianBg,
+                                    labelColor = TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Text(strings.bufferProfile, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val profiles = listOf(
+                            BufferProfile.LOW_LATENCY to strings.bufferLowLatency,
+                            BufferProfile.NORMAL to strings.bufferNormal,
+                            BufferProfile.STABLE to strings.bufferStable,
+                            BufferProfile.ULTRA_4K to strings.bufferUltra4k,
+                        )
+                        profiles.forEach { (profile, label) ->
+                            FilterChip(
+                                selected = preferences.bufferProfile == profile,
+                                onClick = { onSelectBufferProfile(profile) },
+                                label = { Text(label, maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                    containerColor = ObsidianBg,
+                                    labelColor = TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SettingsToggleRow(
+                        title = strings.preferExternalPlayer,
+                        subtitle = strings.preferExternalPlayerDesc,
+                        checked = preferences.preferExternalPlayer,
+                        onCheckedChange = onToggleExternalPlayer,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SettingsToggleRow(
+                        title = strings.autoPlayLastChannel,
+                        subtitle = strings.autoPlayLastChannelDesc,
+                        checked = preferences.autoPlayLastChannel,
+                        onCheckedChange = onToggleAutoPlayLast,
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = userAgentDraft,
+                        onValueChange = { userAgentDraft = it },
+                        label = { Text(strings.userAgentLabel) },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFamily),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (userAgentDraft != preferences.userAgent) {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(onClick = { onSaveUserAgent(userAgentDraft) }) {
+                            Text(strings.save)
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { showClearHistoryConfirm = true },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ObsidianBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.clearHistory)
+                    }
+                }
+            }
+
+            // Parental Control Section
+            item {
+                SettingsSectionCard(title = strings.parentalSection) {
+                    SettingsToggleRow(
+                        title = strings.parentalControlTitle,
+                        subtitle = strings.parentalControlDesc,
+                        checked = preferences.parentalEnabled,
+                        onCheckedChange = { enable ->
+                            if (enable && preferences.parentalPin.isEmpty()) {
+                                showPinSetupDialog = true
+                            } else {
+                                onToggleParental(enable)
+                            }
+                        },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { showPinSetupDialog = true },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ObsidianBorder),
+                    ) {
+                        Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.setPinTitle)
+                    }
+                }
+            }
+
+            // Legal Disclaimer & About
+            item {
+                SettingsSectionCard(title = strings.aboutSection) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "${strings.appName} • ${strings.versionLabel} 1.0.0",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = TextPrimary,
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianBg,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = strings.createdByText,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = TextPrimary,
+                            )
+                            Text(
+                                text = strings.developerLink,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = MonoFamily,
+                                    textDecoration = TextDecoration.Underline,
+                                ),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clickable {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(strings.developerLink))
+                                            )
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp)
+                                    .testTag("about_developer_link"),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = strings.disclaimerTitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = strings.disclaimerBody,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                    )
+                }
+            }
+        }
+    }
+
+    portalToDelete?.let { portal ->
+        AlertDialog(
+            onDismissRequest = { portalToDelete = null },
+            containerColor = ObsidianSurface,
+            title = { Text(strings.delete, color = TextPrimary) },
+            text = { Text(strings.deletePortalConfirm, color = TextSecondary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeletePortal(portal)
+                        portalToDelete = null
+                    }
+                ) { Text(strings.delete, color = ErrorRose) }
+            },
+            dismissButton = {
+                TextButton(onClick = { portalToDelete = null }) {
+                    Text(strings.cancel, color = TextSecondary)
+                }
+            },
+        )
+    }
+
+    if (showClearHistoryConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryConfirm = false },
+            containerColor = ObsidianSurface,
+            title = { Text(strings.clearHistory, color = TextPrimary) },
+            text = { Text(strings.clearHistoryConfirm, color = TextSecondary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onClearHistory()
+                        showClearHistoryConfirm = false
+                    }
+                ) { Text(strings.delete, color = ErrorRose) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryConfirm = false }) {
+                    Text(strings.cancel, color = TextSecondary)
+                }
+            },
+        )
+    }
+
+    if (showPinSetupDialog) {
+        PinDialog(
+            title = strings.setPinTitle,
+            onDismiss = { showPinSetupDialog = false },
+            onSuccess = { pin ->
+                onSetParentalPin(pin, true)
+                showPinSetupDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingsSectionCard(
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = ObsidianSurfaceElevated,
+        border = BorderStroke(1.dp, ObsidianBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(10.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun PortalItemCard(
+    portal: PortalEntity,
+    isActive: Boolean,
+    onSelect: () -> Unit,
+    onSync: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    Surface(
+        onClick = onSelect,
+        shape = RoundedCornerShape(18.dp),
+        color = ObsidianSurfaceElevated,
+        border = BorderStroke(
+            1.dp,
+            if (isActive) MaterialTheme.colorScheme.primary else ObsidianBorder,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PortalTypeBadge(portal.type)
+                Text(
+                    text = portal.name,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isActive) {
+                    QualityBadge(
+                        label = strings.portalActiveBadge,
+                        containerColor = OnlineEmerald.copy(alpha = 0.16f),
+                        contentColor = OnlineEmerald,
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = if (portal.type == PortalType.M3U_FILE) {
+                    portal.localFileUri.substringAfterLast('/')
+                } else {
+                    portal.serverUrl
+                },
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                color = TextTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (portal.macAddress.isNotBlank() && portal.type == PortalType.STALKER) {
+                Text(
+                    text = portal.macAddress,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "${strings.channelsCount(portal.liveCount)} • ${strings.moviesCount(portal.movieCount)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                )
+                Row {
+                    IconButton(onClick = onSync) {
+                        Icon(
+                            imageVector = Icons.Rounded.Sync,
+                            contentDescription = strings.syncNow,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(onClick = onEdit) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = strings.edit,
+                            tint = TextSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(
+                            imageVector = Icons.Rounded.Delete,
+                            contentDescription = strings.delete,
+                            tint = ErrorRose,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

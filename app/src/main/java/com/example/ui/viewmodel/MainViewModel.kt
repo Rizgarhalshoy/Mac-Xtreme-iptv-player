@@ -1,0 +1,740 @@
+package com.example.ui.viewmodel
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.AppPreferences
+import com.example.data.local.AspectRatioMode
+import com.example.data.local.BufferProfile
+import com.example.data.local.CategoryEntity
+import com.example.data.local.ContentType
+import com.example.data.local.EpgProgramEntity
+import com.example.data.local.PortalEntity
+import com.example.data.local.PortalType
+import com.example.data.local.PreferencesRepository
+import com.example.data.local.StreamItemEntity
+import com.example.data.local.WatchHistoryEntity
+import com.example.data.remote.EpisodeItem
+import com.example.data.remote.VodDetailInfo
+import com.example.data.repository.IptvRepository
+import com.example.localization.AppLanguage
+import com.example.localization.stringsFor
+import com.example.ui.theme.AccentTheme
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+enum class MainTab {
+    HOME,
+    LIVE,
+    MOVIES,
+    SERIES,
+    GUIDE,
+}
+
+enum class VodSortMode {
+    RECENT,
+    NAME,
+    RATING,
+}
+
+data class PlaybackRequest(
+    val streamKey: String,
+    val streamItemId: Long,
+    val contentType: ContentType,
+    val title: String,
+    val subtitle: String,
+    val logoUrl: String,
+    val streamUrl: String,
+    val cmd: String = "",
+    val initialPositionMs: Long = 0L,
+    val isLive: Boolean = false,
+    val isCatchup: Boolean = false,
+    val epgChannelId: String = "",
+    val headers: Map<String, String> = emptyMap(),
+)
+
+sealed class AppOverlayScreen {
+    data object None : AppOverlayScreen()
+    data object Settings : AppOverlayScreen()
+    data class MediaDetail(val item: StreamItemEntity) : AppOverlayScreen()
+    data class Player(val request: PlaybackRequest) : AppOverlayScreen()
+}
+
+data class PortalDialogState(
+    val visible: Boolean = false,
+    val editingPortal: PortalEntity? = null,
+    val initialType: PortalType = PortalType.STALKER,
+)
+
+data class MediaDetailState(
+    val loading: Boolean = false,
+    val detail: VodDetailInfo? = null,
+    val selectedSeason: Int = 1,
+    val error: String? = null,
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainViewModel(
+    private val repository: IptvRepository,
+    private val prefsRepo: PreferencesRepository,
+) : ViewModel() {
+
+    val preferences: StateFlow<AppPreferences> = prefsRepo.preferences
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppPreferences())
+
+    val portals: StateFlow<List<PortalEntity>> = repository.portals
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activePortal: StateFlow<PortalEntity?> = combine(portals, preferences) { list, prefs ->
+        list.firstOrNull { it.id == prefs.activePortalId } ?: list.firstOrNull()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val activePortalIdFlow = activePortal
+        .map { it?.id ?: -1L }
+        .distinctUntilChanged()
+
+    val liveCategories: StateFlow<List<CategoryEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) repository.observeCategories(id, ContentType.LIVE) else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val movieCategories: StateFlow<List<CategoryEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) repository.observeCategories(id, ContentType.MOVIE) else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val seriesCategories: StateFlow<List<CategoryEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) repository.observeCategories(id, ContentType.SERIES) else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val liveStreams: StateFlow<List<StreamItemEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) repository.observeStreams(id, ContentType.LIVE) else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val movieStreams: StateFlow<List<StreamItemEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) repository.observeStreams(id, ContentType.MOVIE) else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val seriesStreams: StateFlow<List<StreamItemEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) repository.observeStreams(id, ContentType.SERIES) else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val favorites: StateFlow<List<StreamItemEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) repository.observeFavorites(id) else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val watchHistory: StateFlow<List<WatchHistoryEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) repository.observeWatchHistory(id) else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val epgPrograms: StateFlow<List<EpgProgramEntity>> = activePortalIdFlow.flatMapLatest { id ->
+        if (id > 0L) {
+            val now = System.currentTimeMillis()
+            repository.observeEpgInRange(
+                portalId = id,
+                fromMs = now - 30L * 60 * 60 * 1000,
+                toMs = now + 48L * 60 * 60 * 1000,
+            )
+        } else {
+            flowOf(emptyList())
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Navigation & UI state
+    private val _selectedTab = MutableStateFlow(MainTab.HOME)
+    val selectedTab: StateFlow<MainTab> = _selectedTab.asStateFlow()
+
+    private val _overlayStack = MutableStateFlow<List<AppOverlayScreen>>(emptyList())
+    val overlayStack: StateFlow<List<AppOverlayScreen>> = _overlayStack.asStateFlow()
+
+    val currentOverlay: StateFlow<AppOverlayScreen> = _overlayStack
+        .map { it.lastOrNull() ?: AppOverlayScreen.None }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppOverlayScreen.None)
+
+    private val _isSyncing = MutableStateFlow(false)
+    val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    private val _portalDialog = MutableStateFlow(PortalDialogState())
+    val portalDialog: StateFlow<PortalDialogState> = _portalDialog.asStateFlow()
+
+    private val _showQuickStreamDialog = MutableStateFlow(false)
+    val showQuickStreamDialog: StateFlow<Boolean> = _showQuickStreamDialog.asStateFlow()
+
+    private val _mediaDetailState = MutableStateFlow(MediaDetailState())
+    val mediaDetailState: StateFlow<MediaDetailState> = _mediaDetailState.asStateFlow()
+
+    // Filter state
+    private val _liveCategoryId = MutableStateFlow("ALL")
+    val liveCategoryId: StateFlow<String> = _liveCategoryId.asStateFlow()
+
+    private val _liveSearch = MutableStateFlow("")
+    val liveSearch: StateFlow<String> = _liveSearch.asStateFlow()
+
+    private val _liveGridMode = MutableStateFlow(false)
+    val liveGridMode: StateFlow<Boolean> = _liveGridMode.asStateFlow()
+
+    private val _movieCategoryId = MutableStateFlow("ALL")
+    val movieCategoryId: StateFlow<String> = _movieCategoryId.asStateFlow()
+
+    private val _movieSearch = MutableStateFlow("")
+    val movieSearch: StateFlow<String> = _movieSearch.asStateFlow()
+
+    private val _movieSort = MutableStateFlow(VodSortMode.RECENT)
+    val movieSort: StateFlow<VodSortMode> = _movieSort.asStateFlow()
+
+    private val _seriesCategoryId = MutableStateFlow("ALL")
+    val seriesCategoryId: StateFlow<String> = _seriesCategoryId.asStateFlow()
+
+    private val _seriesSearch = MutableStateFlow("")
+    val seriesSearch: StateFlow<String> = _seriesSearch.asStateFlow()
+
+    private val _seriesSort = MutableStateFlow(VodSortMode.RECENT)
+    val seriesSort: StateFlow<VodSortMode> = _seriesSort.asStateFlow()
+
+    private val _epgDayOffset = MutableStateFlow(0) // -1 Yesterday, 0 Today, +1 Tomorrow
+    val epgDayOffset: StateFlow<Int> = _epgDayOffset.asStateFlow()
+
+    private val _epgSearch = MutableStateFlow("")
+    val epgSearch: StateFlow<String> = _epgSearch.asStateFlow()
+
+    private val _unlockedCategoryIds = MutableStateFlow<Set<String>>(emptySet())
+    val unlockedCategoryIds: StateFlow<Set<String>> = _unlockedCategoryIds.asStateFlow()
+
+    private val _pendingUnlockCategoryId = MutableStateFlow<String?>(null)
+    val pendingUnlockCategoryId: StateFlow<String?> = _pendingUnlockCategoryId.asStateFlow()
+
+    private val _isResolvingStream = MutableStateFlow(false)
+    val isResolvingStream: StateFlow<Boolean> = _isResolvingStream.asStateFlow()
+
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val messages = _messages.asSharedFlow()
+
+    fun selectTab(tab: MainTab) {
+        _selectedTab.value = tab
+    }
+
+    fun openSettings() {
+        _overlayStack.value = _overlayStack.value + AppOverlayScreen.Settings
+    }
+
+    fun openMediaDetail(item: StreamItemEntity) {
+        _overlayStack.value = _overlayStack.value + AppOverlayScreen.MediaDetail(item)
+        _mediaDetailState.value = MediaDetailState(loading = true)
+        val portal = activePortal.value
+        if (portal != null && portal.type == PortalType.XTREAM) {
+            viewModelScope.launch {
+                runCatching {
+                    repository.fetchVodDetails(portal, item, preferences.value.userAgent)
+                }.onSuccess { detail ->
+                    val firstSeason = detail?.episodesBySeason?.keys?.firstOrNull() ?: 1
+                    _mediaDetailState.value = MediaDetailState(
+                        loading = false,
+                        detail = detail,
+                        selectedSeason = firstSeason,
+                    )
+                }.onFailure { err ->
+                    _mediaDetailState.value = MediaDetailState(
+                        loading = false,
+                        error = err.localizedMessage,
+                    )
+                }
+            }
+        } else {
+            _mediaDetailState.value = MediaDetailState(loading = false)
+        }
+    }
+
+    fun selectSeason(season: Int) {
+        _mediaDetailState.value = _mediaDetailState.value.copy(selectedSeason = season)
+    }
+
+    fun popOverlay() {
+        val current = _overlayStack.value
+        if (current.isNotEmpty()) {
+            _overlayStack.value = current.dropLast(1)
+        }
+    }
+
+    fun setLiveCategory(catId: String, isLocked: Boolean) {
+        val prefs = preferences.value
+        if (isLocked && prefs.parentalEnabled && prefs.parentalPin.isNotEmpty() && catId !in _unlockedCategoryIds.value) {
+            _pendingUnlockCategoryId.value = catId
+        } else {
+            _liveCategoryId.value = catId
+        }
+    }
+
+    fun dismissUnlockDialog() {
+        _pendingUnlockCategoryId.value = null
+    }
+
+    fun confirmUnlockCategory(catId: String) {
+        _unlockedCategoryIds.value = _unlockedCategoryIds.value + catId
+        _liveCategoryId.value = catId
+        _pendingUnlockCategoryId.value = null
+    }
+
+    fun setLiveSearch(q: String) { _liveSearch.value = q }
+    fun toggleLiveGridMode() { _liveGridMode.value = !_liveGridMode.value }
+
+    fun setMovieCategory(catId: String) { _movieCategoryId.value = catId }
+    fun setMovieSearch(q: String) { _movieSearch.value = q }
+    fun setMovieSort(sort: VodSortMode) { _movieSort.value = sort }
+
+    fun setSeriesCategory(catId: String) { _seriesCategoryId.value = catId }
+    fun setSeriesSearch(q: String) { _seriesSearch.value = q }
+    fun setSeriesSort(sort: VodSortMode) { _seriesSort.value = sort }
+
+    fun setEpgDayOffset(offset: Int) { _epgDayOffset.value = offset }
+    fun setEpgSearch(q: String) { _epgSearch.value = q }
+
+    // Language & Preferences
+    fun setLanguage(lang: AppLanguage) {
+        viewModelScope.launch { prefsRepo.setLanguage(lang) }
+    }
+
+    fun toggleLanguage() {
+        val next = if (preferences.value.language == AppLanguage.KURDISH) {
+            AppLanguage.ENGLISH
+        } else {
+            AppLanguage.KURDISH
+        }
+        setLanguage(next)
+    }
+
+    fun setAccentTheme(theme: AccentTheme) {
+        viewModelScope.launch { prefsRepo.setAccentTheme(theme) }
+    }
+
+    fun setAspectRatio(mode: AspectRatioMode) {
+        viewModelScope.launch { prefsRepo.setAspectRatio(mode) }
+    }
+
+    fun setPreferExternalPlayer(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setPreferExternalPlayer(enabled) }
+    }
+
+    fun setAutoPlayLastChannel(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setAutoPlayLastChannel(enabled) }
+    }
+
+    fun setBufferProfile(profile: BufferProfile) {
+        viewModelScope.launch { prefsRepo.setBufferProfile(profile) }
+    }
+
+    fun setCompactMode(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setCompactMode(enabled) }
+    }
+
+    fun setUserAgent(userAgent: String) {
+        viewModelScope.launch { prefsRepo.setUserAgent(userAgent) }
+    }
+
+    fun setParentalPin(pin: String, enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setParentalPin(pin, enabled)
+            _unlockedCategoryIds.value = emptySet()
+        }
+    }
+
+    fun setParentalEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setParentalEnabled(enabled)
+            if (!enabled) _unlockedCategoryIds.value = emptySet()
+        }
+    }
+
+    fun toggleCategoryLock(category: CategoryEntity) {
+        viewModelScope.launch {
+            repository.setCategoryLocked(category.id, !category.isLocked)
+        }
+    }
+
+    // Portals
+    fun openAddPortalDialog(type: PortalType = PortalType.STALKER) {
+        _portalDialog.value = PortalDialogState(visible = true, editingPortal = null, initialType = type)
+    }
+
+    fun openEditPortalDialog(portal: PortalEntity) {
+        _portalDialog.value = PortalDialogState(visible = true, editingPortal = portal, initialType = portal.type)
+    }
+
+    fun dismissPortalDialog() {
+        _portalDialog.value = PortalDialogState(visible = false)
+    }
+
+    fun openQuickStreamDialog() { _showQuickStreamDialog.value = true }
+    fun dismissQuickStreamDialog() { _showQuickStreamDialog.value = false }
+
+    fun saveAndSyncPortal(portal: PortalEntity) {
+        _portalDialog.value = PortalDialogState(visible = false)
+        _isSyncing.value = true
+        val strings = stringsFor(preferences.value.language)
+        viewModelScope.launch {
+            runCatching {
+                val summary = repository.savePortalAndSync(portal, preferences.value.userAgent)
+                prefsRepo.setActivePortalId(summary.portal.id)
+                resetFilters()
+                summary
+            }.onSuccess { summary ->
+                _messages.tryEmit(strings.syncSuccess(summary.liveCount, summary.movieCount, summary.seriesCount))
+            }.onFailure { err ->
+                _messages.tryEmit(strings.syncFailed(err.message ?: strings.unknown))
+            }
+            _isSyncing.value = false
+        }
+    }
+
+    fun switchPortal(portalId: Long) {
+        viewModelScope.launch {
+            prefsRepo.setActivePortalId(portalId)
+            resetFilters()
+        }
+    }
+
+    fun syncActivePortal() {
+        val portal = activePortal.value ?: return
+        syncPortal(portal)
+    }
+
+    fun syncPortal(portal: PortalEntity) {
+        if (_isSyncing.value) return
+        _isSyncing.value = true
+        val strings = stringsFor(preferences.value.language)
+        viewModelScope.launch {
+            runCatching {
+                repository.syncPortal(portal, preferences.value.userAgent)
+            }.onSuccess { summary ->
+                _messages.tryEmit(strings.syncSuccess(summary.liveCount, summary.movieCount, summary.seriesCount))
+            }.onFailure { err ->
+                _messages.tryEmit(strings.syncFailed(err.message ?: strings.unknown))
+            }
+            _isSyncing.value = false
+        }
+    }
+
+    fun deletePortal(portal: PortalEntity) {
+        val strings = stringsFor(preferences.value.language)
+        viewModelScope.launch {
+            repository.deletePortal(portal)
+            val remaining = portals.value.filter { it.id != portal.id }
+            if (preferences.value.activePortalId == portal.id) {
+                prefsRepo.setActivePortalId(remaining.firstOrNull()?.id ?: -1L)
+                resetFilters()
+            }
+            _messages.tryEmit(strings.portalDeleted)
+        }
+    }
+
+    fun refreshEpg() {
+        val portal = activePortal.value ?: return
+        val epgUrl = portal.epgUrl.ifBlank {
+            if (portal.type == PortalType.XTREAM) {
+                "${portal.serverUrl.trim().trimEnd('/')}/xmltv.php?username=${portal.username}&password=${portal.password}"
+            } else {
+                ""
+            }
+        }
+        val strings = stringsFor(preferences.value.language)
+        viewModelScope.launch {
+            _isSyncing.value = true
+            runCatching {
+                if (epgUrl.isNotBlank()) {
+                    repository.refreshXmltvEpg(portal.id, epgUrl, preferences.value.userAgent)
+                } else {
+                    0
+                }
+            }.onFailure { err ->
+                _messages.tryEmit(strings.syncFailed(err.message ?: strings.unknown))
+            }
+            _isSyncing.value = false
+        }
+    }
+
+    fun toggleFavorite(item: StreamItemEntity) {
+        val strings = stringsFor(preferences.value.language)
+        viewModelScope.launch {
+            repository.toggleFavorite(item)
+            val currentOverlay = _overlayStack.value.lastOrNull()
+            if (currentOverlay is AppOverlayScreen.MediaDetail && currentOverlay.item.id == item.id) {
+                _overlayStack.value = _overlayStack.value.dropLast(1) +
+                    AppOverlayScreen.MediaDetail(item.copy(isFavorite = !item.isFavorite))
+            }
+            _messages.tryEmit(
+                if (!item.isFavorite) strings.addedToFavorites else strings.removedFromFavorites
+            )
+        }
+    }
+
+    fun playStreamItem(
+        context: Context,
+        item: StreamItemEntity,
+        forceExternal: Boolean = false,
+        resumeMs: Long = 0L,
+    ) {
+        val portal = activePortal.value
+        val strings = stringsFor(preferences.value.language)
+        viewModelScope.launch {
+            _isResolvingStream.value = true
+            val resolvedUrl = runCatching {
+                repository.resolvePlayableUrl(portal, item, preferences.value.userAgent)
+            }.getOrElse {
+                _isResolvingStream.value = false
+                _messages.tryEmit(strings.streamResolveError)
+                return@launch
+            }
+            _isResolvingStream.value = false
+
+            if (item.contentType == ContentType.LIVE) {
+                prefsRepo.setLastChannelId(item.id)
+            }
+
+            if (forceExternal || preferences.value.preferExternalPlayer) {
+                launchExternalPlayer(context, resolvedUrl, item.title)
+                return@launch
+            }
+
+            val req = PlaybackRequest(
+                streamKey = "${item.contentType.name}_${item.id}",
+                streamItemId = item.id,
+                contentType = item.contentType,
+                title = item.title,
+                subtitle = item.categoryName,
+                logoUrl = item.logoUrl,
+                streamUrl = resolvedUrl,
+                cmd = item.cmd,
+                initialPositionMs = resumeMs,
+                isLive = item.contentType == ContentType.LIVE,
+                epgChannelId = item.epgChannelId,
+                headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
+            )
+            pushOrReplacePlayer(req)
+
+            // Best effort short EPG fetch when tuning a live channel
+            if (item.contentType == ContentType.LIVE && portal != null) {
+                launch {
+                    runCatching {
+                        repository.fetchShortEpgForChannel(portal, item, preferences.value.userAgent)
+                    }
+                }
+            }
+        }
+    }
+
+    fun playEpisode(
+        context: Context,
+        series: StreamItemEntity,
+        episode: EpisodeItem,
+        forceExternal: Boolean = false,
+    ) {
+        if (forceExternal || preferences.value.preferExternalPlayer) {
+            launchExternalPlayer(context, episode.streamUrl, "${series.title} - ${episode.title}")
+            return
+        }
+        val strings = stringsFor(preferences.value.language)
+        val req = PlaybackRequest(
+            streamKey = "EP_${series.id}_${episode.id}",
+            streamItemId = series.id,
+            contentType = ContentType.SERIES,
+            title = series.title,
+            subtitle = "${strings.seasonLabel(episode.seasonNumber)} • ${strings.episodeLabel(episode.episodeNumber)} - ${episode.title}",
+            logoUrl = episode.imageUrl.ifBlank { series.logoUrl },
+            streamUrl = episode.streamUrl,
+            isLive = false,
+            headers = mapOf("User-Agent" to preferences.value.userAgent),
+        )
+        pushOrReplacePlayer(req)
+    }
+
+    fun playCatchup(
+        context: Context,
+        channel: StreamItemEntity,
+        program: EpgProgramEntity,
+    ) {
+        val portal = activePortal.value ?: return
+        val url = repository.buildCatchupUrl(portal, channel, program)
+        if (url.isNullOrBlank()) {
+            playStreamItem(context, channel)
+            return
+        }
+        val req = PlaybackRequest(
+            streamKey = "CATCHUP_${channel.id}_${program.startTimeMs}",
+            streamItemId = channel.id,
+            contentType = ContentType.LIVE,
+            title = program.title,
+            subtitle = channel.title,
+            logoUrl = channel.logoUrl,
+            streamUrl = url,
+            isLive = false,
+            isCatchup = true,
+            epgChannelId = channel.epgChannelId,
+            headers = mapOf("User-Agent" to preferences.value.userAgent),
+        )
+        pushOrReplacePlayer(req)
+    }
+
+    fun playQuickStream(context: Context, url: String, title: String) {
+        _showQuickStreamDialog.value = false
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank()) return
+        val displayTitle = title.ifBlank { cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "Live Stream" } }
+        if (preferences.value.preferExternalPlayer) {
+            launchExternalPlayer(context, cleanUrl, displayTitle)
+            return
+        }
+        val req = PlaybackRequest(
+            streamKey = "DIRECT_${cleanUrl.hashCode()}",
+            streamItemId = -1L,
+            contentType = ContentType.LIVE,
+            title = displayTitle,
+            subtitle = cleanUrl,
+            logoUrl = "",
+            streamUrl = cleanUrl,
+            isLive = cleanUrl.contains(".m3u8", ignoreCase = true) || cleanUrl.contains(".ts", ignoreCase = true),
+            headers = mapOf("User-Agent" to preferences.value.userAgent),
+        )
+        pushOrReplacePlayer(req)
+    }
+
+    fun resumeHistoryItem(context: Context, entry: WatchHistoryEntity) {
+        val portal = activePortal.value
+        val existingStream = when (entry.contentType) {
+            ContentType.LIVE -> liveStreams.value.firstOrNull { it.id == entry.streamItemId }
+            ContentType.MOVIE -> movieStreams.value.firstOrNull { it.id == entry.streamItemId }
+            ContentType.SERIES -> seriesStreams.value.firstOrNull { it.id == entry.streamItemId }
+        }
+        if (existingStream != null && entry.contentType != ContentType.SERIES) {
+            playStreamItem(context, existingStream, resumeMs = entry.positionMs)
+            return
+        }
+        val req = PlaybackRequest(
+            streamKey = entry.streamKey,
+            streamItemId = entry.streamItemId,
+            contentType = entry.contentType,
+            title = entry.title,
+            subtitle = entry.subtitle,
+            logoUrl = entry.logoUrl,
+            streamUrl = entry.streamUrl,
+            cmd = entry.cmd,
+            initialPositionMs = if (entry.contentType == ContentType.LIVE) 0L else entry.positionMs,
+            isLive = entry.contentType == ContentType.LIVE,
+            headers = mapOf("User-Agent" to preferences.value.userAgent),
+        )
+        if (portal != null && portal.type == PortalType.STALKER && entry.cmd.isNotBlank()) {
+            viewModelScope.launch {
+                val url = runCatching {
+                    repository.resolvePlayableUrl(
+                        portal,
+                        StreamItemEntity(
+                            portalId = portal.id,
+                            remoteId = "",
+                            contentType = entry.contentType,
+                            title = entry.title,
+                            categoryId = "",
+                            categoryName = "",
+                            cmd = entry.cmd,
+                            streamUrl = entry.streamUrl,
+                        ),
+                        preferences.value.userAgent,
+                    )
+                }.getOrDefault(entry.streamUrl)
+                pushOrReplacePlayer(req.copy(streamUrl = url))
+            }
+        } else {
+            pushOrReplacePlayer(req)
+        }
+    }
+
+    fun savePlaybackProgress(req: PlaybackRequest, positionMs: Long, durationMs: Long) {
+        val portalId = activePortal.value?.id ?: return
+        if (req.streamItemId <= 0L) return
+        viewModelScope.launch {
+            repository.saveWatchProgress(
+                portalId = portalId,
+                streamKey = req.streamKey,
+                streamItemId = req.streamItemId,
+                contentType = req.contentType,
+                title = req.title,
+                subtitle = req.subtitle,
+                logoUrl = req.logoUrl,
+                streamUrl = req.streamUrl,
+                cmd = req.cmd,
+                positionMs = positionMs,
+                durationMs = durationMs,
+            )
+        }
+    }
+
+    fun clearHistory() {
+        val portalId = activePortal.value?.id ?: return
+        val strings = stringsFor(preferences.value.language)
+        viewModelScope.launch {
+            repository.clearHistory(portalId)
+            _messages.tryEmit(strings.historyCleared)
+        }
+    }
+
+    fun zapChannel(context: Context, currentStreamId: Long, delta: Int) {
+        val channels = liveStreams.value
+        if (channels.isEmpty()) return
+        val idx = channels.indexOfFirst { it.id == currentStreamId }
+        val nextIdx = if (idx == -1) 0 else (idx + delta + channels.size) % channels.size
+        playStreamItem(context, channels[nextIdx])
+    }
+
+    fun launchExternalPlayer(context: Context, url: String, title: String) {
+        val strings = stringsFor(preferences.value.language)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(url), "video/*")
+            putExtra("title", title)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            context.startActivity(Intent.createChooser(intent, strings.openExternalPlayer))
+        }.onFailure {
+            _messages.tryEmit(strings.noExternalPlayerFound)
+        }
+    }
+
+    private fun pushOrReplacePlayer(request: PlaybackRequest) {
+        val stack = _overlayStack.value
+        _overlayStack.value = if (stack.lastOrNull() is AppOverlayScreen.Player) {
+            stack.dropLast(1) + AppOverlayScreen.Player(request)
+        } else {
+            stack + AppOverlayScreen.Player(request)
+        }
+    }
+
+    private fun resetFilters() {
+        _liveCategoryId.value = "ALL"
+        _movieCategoryId.value = "ALL"
+        _seriesCategoryId.value = "ALL"
+        _liveSearch.value = ""
+        _movieSearch.value = ""
+        _seriesSearch.value = ""
+        _epgSearch.value = ""
+    }
+
+    class Factory(
+        private val repository: IptvRepository,
+        private val prefsRepo: PreferencesRepository,
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return MainViewModel(repository, prefsRepo) as T
+        }
+    }
+}
