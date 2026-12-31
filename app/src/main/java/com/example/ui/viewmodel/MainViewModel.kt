@@ -185,6 +185,9 @@ class MainViewModel(
     private val _showQuickStreamDialog = MutableStateFlow(false)
     val showQuickStreamDialog: StateFlow<Boolean> = _showQuickStreamDialog.asStateFlow()
 
+    private val _showBulkImportDialog = MutableStateFlow(false)
+    val showBulkImportDialog: StateFlow<Boolean> = _showBulkImportDialog.asStateFlow()
+
     private val _mediaDetailState = MutableStateFlow(MediaDetailState())
     val mediaDetailState: StateFlow<MediaDetailState> = _mediaDetailState.asStateFlow()
 
@@ -390,6 +393,111 @@ class MainViewModel(
 
     fun openQuickStreamDialog() { _showQuickStreamDialog.value = true }
     fun dismissQuickStreamDialog() { _showQuickStreamDialog.value = false }
+
+    fun openBulkImportDialog() { _showBulkImportDialog.value = true }
+    fun dismissBulkImportDialog() { _showBulkImportDialog.value = false }
+
+    fun openDuplicatePortalDialog(portal: PortalEntity) {
+        _portalDialog.value = PortalDialogState(
+            visible = true,
+            editingPortal = PortalEntity(
+                id = 0L,
+                name = "",
+                type = portal.type,
+                serverUrl = portal.serverUrl,
+                epgUrl = portal.epgUrl,
+                customEndpointPath = portal.customEndpointPath,
+            ),
+            initialType = portal.type,
+        )
+    }
+
+    fun saveAndKeepAddingPortal(portal: PortalEntity) {
+        val isKurdish = preferences.value.language == AppLanguage.KURDISH
+        viewModelScope.launch {
+            runCatching {
+                val id = repository.savePortalOnly(portal.copy(id = 0L))
+                if (preferences.value.activePortalId <= 0L) {
+                    prefsRepo.setActivePortalId(id)
+                }
+            }.onSuccess {
+                _messages.tryEmit(if (isKurdish) "پۆرتاڵ زیاد کرا" else "Portal added")
+            }.onFailure { err ->
+                _messages.tryEmit(err.message ?: "Save failed")
+            }
+        }
+    }
+
+    fun savePortalOnly(portal: PortalEntity) {
+        _portalDialog.value = PortalDialogState(visible = false)
+        val isKurdish = preferences.value.language == AppLanguage.KURDISH
+        viewModelScope.launch {
+            runCatching {
+                val id = repository.savePortalOnly(portal)
+                if (preferences.value.activePortalId <= 0L) {
+                    prefsRepo.setActivePortalId(id)
+                }
+            }.onSuccess {
+                _messages.tryEmit(if (isKurdish) "پۆرتاڵ پاشەکەوت کرا" else "Portal saved")
+            }.onFailure { err ->
+                _messages.tryEmit(err.message ?: "Save failed")
+            }
+        }
+    }
+
+    fun bulkImportPortals(rawText: String) {
+        _showBulkImportDialog.value = false
+        val isKurdish = preferences.value.language == AppLanguage.KURDISH
+        val parsed = PortalUrlHelper.parseBulkPortals(rawText)
+        if (parsed.isEmpty()) {
+            _messages.tryEmit(if (isKurdish) "هیچ لینکێکی دروست نەدۆزرایەوە" else "No valid portal links found")
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                repository.saveBulkPortals(parsed)
+            }.onSuccess { added ->
+                _messages.tryEmit(
+                    if (isKurdish) "$added پۆرتاڵی نوێ زیاد کرا (کۆی گشتی بێ سنوور)"
+                    else "Added $added new portal(s) (unlimited supported)"
+                )
+            }.onFailure { err ->
+                _messages.tryEmit(err.message ?: "Import failed")
+            }
+        }
+    }
+
+    fun refreshActivePlayerLink(request: PlaybackRequest) {
+        val portal = activePortal.value ?: return
+        if (portal.type != PortalType.STALKER || request.cmd.isBlank()) return
+        viewModelScope.launch {
+            val freshUrl = runCatching {
+                repository.resolvePlayableUrl(
+                    portal,
+                    StreamItemEntity(
+                        id = request.streamItemId,
+                        portalId = portal.id,
+                        remoteId = "",
+                        contentType = request.contentType,
+                        title = request.title,
+                        categoryId = "",
+                        categoryName = "",
+                        cmd = request.cmd,
+                        streamUrl = request.streamUrl,
+                    ),
+                    preferences.value.userAgent,
+                )
+            }.getOrNull()
+            if (!freshUrl.isNullOrBlank()) {
+                pushOrReplacePlayer(
+                    request.copy(
+                        streamUrl = freshUrl,
+                        headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
+                    )
+                )
+            }
+        }
+    }
 
     fun dismissSyncError() {
         _syncError.value = null
@@ -669,7 +777,7 @@ class MainViewModel(
             logoUrl = episode.imageUrl.ifBlank { series.logoUrl },
             streamUrl = episode.streamUrl,
             isLive = false,
-            headers = mapOf("User-Agent" to preferences.value.userAgent),
+            headers = repository.buildPlaybackHeaders(activePortal.value, preferences.value.userAgent),
         )
         pushOrReplacePlayer(req)
     }
@@ -696,14 +804,14 @@ class MainViewModel(
             isLive = false,
             isCatchup = true,
             epgChannelId = channel.epgChannelId,
-            headers = mapOf("User-Agent" to preferences.value.userAgent),
+            headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
         )
         pushOrReplacePlayer(req)
     }
 
     fun playQuickStream(context: Context, url: String, title: String) {
         _showQuickStreamDialog.value = false
-        val cleanUrl = url.trim()
+        val cleanUrl = PortalUrlHelper.normalizeServerUrl(url)
         if (cleanUrl.isBlank()) return
         val displayTitle = title.ifBlank { cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "Live Stream" } }
         if (preferences.value.preferExternalPlayer) {
@@ -718,8 +826,8 @@ class MainViewModel(
             subtitle = cleanUrl,
             logoUrl = "",
             streamUrl = cleanUrl,
-            isLive = cleanUrl.contains(".m3u8", ignoreCase = true) || cleanUrl.contains(".ts", ignoreCase = true),
-            headers = mapOf("User-Agent" to preferences.value.userAgent),
+            isLive = cleanUrl.contains(".m3u8", ignoreCase = true) || cleanUrl.contains(".ts", ignoreCase = true) || cleanUrl.contains("/live/", ignoreCase = true),
+            headers = repository.buildPlaybackHeaders(null, preferences.value.userAgent),
         )
         pushOrReplacePlayer(req)
     }

@@ -91,20 +91,14 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.data.local.AspectRatioMode
 import com.example.data.local.BufferProfile
 import com.example.data.local.EpgProgramEntity
 import com.example.data.local.StreamItemEntity
-import com.example.data.remote.PortalUrlHelper
 import com.example.localization.LocalAppStrings
+import com.example.ui.player.StreamPlayerEngine
 import com.example.ui.components.LiveIndicatorBadge
 import com.example.ui.components.QualityBadge
 import com.example.ui.components.StreamLogoCard
@@ -138,6 +132,7 @@ fun PlayerScreen(
     onZapChannel: (delta: Int) -> Unit,
     onSelectChannel: (StreamItemEntity) -> Unit,
     onOpenExternalPlayer: (url: String, title: String) -> Unit,
+    onRefreshStreamLink: (() -> Unit)? = null,
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
@@ -159,9 +154,19 @@ fun PlayerScreen(
     var currentTracks by remember { mutableStateOf(Tracks.EMPTY) }
     var reloadNonce by remember { mutableIntStateOf(0) }
     var isLandscape by remember { mutableStateOf(false) }
-    var activeStreamUrl by remember(request.streamUrl) { mutableStateOf(request.streamUrl) }
-    var triedFallback by remember(request.streamUrl) { mutableStateOf(false) }
+    val recoveryAttempts = remember(request.streamUrl, request.headers, request.isLive) {
+        StreamPlayerEngine.buildRecoveryAttempts(
+            originalUrl = request.streamUrl,
+            baseHeaders = request.headers,
+            isLive = request.isLive,
+        )
+    }
+    var attemptIndex by remember(request.streamUrl) { mutableIntStateOf(0) }
+    var recoveryLabel by remember(request.streamUrl) { mutableStateOf<String?>(null) }
     var resolutionBadge by remember(request.streamUrl) { mutableStateOf<String?>(null) }
+    var behindLiveRetries by remember(request.streamUrl) { mutableIntStateOf(0) }
+    val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
+    val activeStreamUrl = currentAttempt.url
     val playerFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
@@ -175,48 +180,16 @@ fun PlayerScreen(
         }
     }
 
-    val exoPlayer = remember(activeStreamUrl, bufferProfile, reloadNonce) {
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                bufferProfile.minMs,
-                bufferProfile.maxMs,
-                bufferProfile.playbackMs,
-                bufferProfile.playbackMs,
-            )
-            .build()
-
-        // Enable hardware + software decoder fallback for 4K / HEVC / H.265 / AV1 streams
-        val renderersFactory = DefaultRenderersFactory(context)
-            .setEnableDecoderFallback(true)
-
-        val trackSelector = DefaultTrackSelector(context).apply {
-            parameters = buildUponParameters()
-                .setMaxVideoSize(4096, 2160)
-                .setMaxVideoFrameRate(60)
-                .setAllowVideoMixedMimeTypeAdaptiveness(true)
-                .setAllowVideoNonSeamlessAdaptiveness(true)
-                .build()
-        }
-
-        val dsFactory = OkHttpDataSource.Factory(okHttpClient)
-            .setDefaultRequestProperties(request.headers)
-
-        val mediaSourceFactory = DefaultMediaSourceFactory(context)
-            .setDataSourceFactory(dsFactory)
-
-        ExoPlayer.Builder(context, renderersFactory)
-            .setTrackSelector(trackSelector)
-            .setLoadControl(loadControl)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .build()
-            .apply {
-                setMediaItem(MediaItem.fromUri(activeStreamUrl))
-                if (request.initialPositionMs > 0L && !request.isLive) {
-                    seekTo(request.initialPositionMs)
-                }
-                playWhenReady = true
-                prepare()
-            }
+    val exoPlayer = remember(currentAttempt, bufferProfile, reloadNonce) {
+        StreamPlayerEngine.buildPlayer(
+            context = context,
+            okHttpClient = okHttpClient,
+            bufferProfile = bufferProfile,
+            attempt = currentAttempt,
+            baseHeaders = request.headers,
+            initialPositionMs = request.initialPositionMs,
+            isLive = request.isLive,
+        )
     }
 
     // Keep screen on + release cleanly + restore orientation
@@ -231,6 +204,8 @@ fun PlayerScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
+                    recoveryLabel = null
+                    behindLiveRetries = 0
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 }
             }
@@ -253,19 +228,29 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // Automatic .m3u8 <-> .ts live stream fallback before showing error!
-                if (request.isLive && !triedFallback) {
-                    val altUrl = PortalUrlHelper.buildAlternativeLiveUrl(activeStreamUrl)
-                    if (altUrl != null) {
-                        triedFallback = true
-                        playbackError = null
-                        isBuffering = true
-                        activeStreamUrl = altUrl
-                        return
-                    }
+                // Live edge fell behind — jump straight back to live edge seamlessly
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && behindLiveRetries < 3) {
+                    behindLiveRetries++
+                    playbackError = null
+                    isBuffering = true
+                    exoPlayer.seekToDefaultPosition()
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                    return
+                }
+                // Automatic multi-stage recovery (.m3u8 <-> .ts, HLS/TS override, alternate UA, legacy HTTP, scheme)
+                val nextIdx = attemptIndex + 1
+                if (nextIdx < recoveryAttempts.size) {
+                    val nextAttempt = recoveryAttempts[nextIdx]
+                    recoveryLabel = nextAttempt.label.ifBlank { "Retry ${nextIdx + 1}" }
+                    playbackError = null
+                    isBuffering = true
+                    attemptIndex = nextIdx
+                    return
                 }
                 isBuffering = false
-                playbackError = error.localizedMessage ?: strings.playbackErrorTitle
+                recoveryLabel = null
+                playbackError = StreamPlayerEngine.describePlaybackError(error)
             }
         }
         exoPlayer.addListener(listener)
@@ -426,7 +411,7 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        // Buffering Indicator
+        // Buffering Indicator (shows active auto-recovery mode if retrying!)
         if (isBuffering && playbackError == null) {
             Column(
                 modifier = Modifier.align(Alignment.Center),
@@ -438,7 +423,7 @@ fun PlayerScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = strings.buffering,
+                    text = recoveryLabel?.let { "${strings.buffering} ($it)" } ?: strings.buffering,
                     style = MaterialTheme.typography.bodySmall,
                     color = TextPrimary,
                 )
@@ -449,11 +434,11 @@ fun PlayerScreen(
         if (playbackError != null) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = ObsidianSurface.copy(alpha = 0.92f),
+                color = ObsidianSurface.copy(alpha = 0.94f),
                 border = BorderStroke(1.dp, ErrorRose.copy(alpha = 0.5f)),
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(horizontal = 28.dp),
+                    .padding(horizontal = 24.dp),
             ) {
                 Column(
                     modifier = Modifier.padding(22.dp),
@@ -469,15 +454,18 @@ fun PlayerScreen(
                         text = playbackError.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
-                        maxLines = 3,
+                        maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(14.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Surface(
                             onClick = {
                                 playbackError = null
+                                recoveryLabel = null
+                                attemptIndex = 0
                                 reloadNonce++
+                                onRefreshStreamLink?.invoke()
                             },
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.primary,
@@ -492,7 +480,7 @@ fun PlayerScreen(
                             }
                         }
                         Surface(
-                            onClick = { onOpenExternalPlayer(request.streamUrl, request.title) },
+                            onClick = { onOpenExternalPlayer(activeStreamUrl, request.title) },
                             shape = RoundedCornerShape(12.dp),
                             color = ObsidianSurfaceElevated,
                             border = BorderStroke(1.dp, ObsidianBorder),

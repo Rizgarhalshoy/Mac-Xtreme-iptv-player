@@ -18,6 +18,7 @@ import com.example.data.remote.XmltvParser
 import com.example.data.remote.XtreamApiClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -61,6 +62,46 @@ class IptvRepository(
         dao.observeEpgInRange(portalId, fromMs, toMs)
 
     suspend fun getPortalById(id: Long): PortalEntity? = dao.getPortalById(id)
+
+    suspend fun savePortalOnly(portal: PortalEntity): Long =
+        withContext(Dispatchers.IO) {
+            val normalizedPortal = portal.copy(
+                serverUrl = if (portal.type != PortalType.M3U_FILE) {
+                    PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+                } else portal.serverUrl,
+                macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
+            )
+            if (normalizedPortal.id == 0L) {
+                dao.insertPortal(normalizedPortal)
+            } else {
+                dao.updatePortal(normalizedPortal)
+                normalizedPortal.id
+            }
+        }
+
+    suspend fun saveBulkPortals(items: List<PortalEntity>): Int =
+        withContext(Dispatchers.IO) {
+            if (items.isEmpty()) return@withContext 0
+            val existing = dao.observePortals().first()
+            val seenKeys = existing.map { p ->
+                "${p.type.name}|${PortalUrlHelper.normalizeServerUrl(p.serverUrl).lowercase()}|${p.macAddress.uppercase()}|${p.username.lowercase()}"
+            }.toMutableSet()
+            var added = 0
+            for (raw in items) {
+                val normalized = raw.copy(
+                    serverUrl = if (raw.type != PortalType.M3U_FILE) {
+                        PortalUrlHelper.normalizeServerUrl(raw.serverUrl)
+                    } else raw.serverUrl,
+                    macAddress = PortalUrlHelper.normalizeMacAddress(raw.macAddress),
+                )
+                val key = "${normalized.type.name}|${normalized.serverUrl.lowercase()}|${normalized.macAddress.uppercase()}|${normalized.username.lowercase()}"
+                if (seenKeys.add(key)) {
+                    dao.insertPortal(normalized)
+                    added++
+                }
+            }
+            added
+        }
 
     suspend fun savePortalAndSync(portal: PortalEntity, userAgent: String): SyncSummary =
         withContext(Dispatchers.IO) {
@@ -355,10 +396,14 @@ class IptvRepository(
         return if (portal != null && portal.type == PortalType.STALKER) {
             stalkerClient.buildStreamHeaders(portal, userAgent)
         } else {
+            val smartUa = if (userAgent.isBlank() || userAgent.contains("MAG200", ignoreCase = true)) {
+                "IPTVSmartersPro"
+            } else {
+                userAgent
+            }
             mapOf(
-                "User-Agent" to userAgent.ifBlank { "IPTVSmartersPro" },
+                "User-Agent" to smartUa,
                 "Accept" to "*/*",
-                "Connection" to "keep-alive",
             )
         }
     }

@@ -31,12 +31,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -97,6 +100,8 @@ fun PortalsSettingsScreen(
     onBack: () -> Unit,
     onSelectLanguage: (AppLanguage) -> Unit,
     onAddPortal: (PortalType) -> Unit,
+    onBulkImport: () -> Unit = {},
+    onDuplicatePortal: (PortalEntity) -> Unit = {},
     onEditPortal: (PortalEntity) -> Unit,
     onSwitchPortal: (Long) -> Unit,
     onSyncPortal: (PortalEntity) -> Unit,
@@ -120,6 +125,21 @@ fun PortalsSettingsScreen(
     var showPinSetupDialog by remember { mutableStateOf(false) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
     var userAgentDraft by remember(preferences.userAgent) { mutableStateOf(preferences.userAgent) }
+    var portalSearch by remember { mutableStateOf("") }
+    var portalTypeFilter by remember { mutableStateOf<PortalType?>(null) }
+    val isKurdish = preferences.language == AppLanguage.KURDISH
+    val filteredPortals = remember(portals, portalSearch, portalTypeFilter) {
+        portals.filter { p ->
+            val matchType = portalTypeFilter == null || p.type == portalTypeFilter
+            val q = portalSearch.trim()
+            val matchQuery = q.isEmpty() ||
+                p.name.contains(q, ignoreCase = true) ||
+                p.serverUrl.contains(q, ignoreCase = true) ||
+                p.macAddress.contains(q, ignoreCase = true) ||
+                p.username.contains(q, ignoreCase = true)
+            matchType && matchQuery
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -223,34 +243,129 @@ fun PortalsSettingsScreen(
                 }
             }
 
-            // Portals Section
+            // Portals Section (Unlimited Stalker, Xtream, M3U)
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(strings.portalsSection, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-                    Button(
-                        onClick = { onAddPortal(PortalType.STALKER) },
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        modifier = Modifier.testTag("settings_add_portal_button"),
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(strings.addPortal)
+                        Column {
+                            Text(
+                                text = "${strings.portalsSection} (${portals.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                            )
+                            Text(
+                                text = if (isKurdish) "بێ سنوور — کۆدی Xtream، MAC، یان M3U" else "Unlimited Xtream codes, MACs & links",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                            )
+                        }
+                        Button(
+                            onClick = onBulkImport,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("settings_bulk_import_button"),
+                        ) {
+                            Icon(Icons.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isKurdish) "هاوردەکردنی بەکۆمەڵ" else "Bulk Import")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onAddPortal(PortalType.STALKER) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("settings_add_portal_button"),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.sourceTypeStalker)
+                        }
+                        OutlinedButton(
+                            onClick = { onAddPortal(PortalType.XTREAM) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("settings_add_xtream_button"),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.sourceTypeXtream)
+                        }
+                        OutlinedButton(
+                            onClick = { onAddPortal(PortalType.M3U_URL) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ObsidianBorder),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.sourceTypeM3uUrl)
+                        }
+                    }
+
+                    if (portals.size >= 2) {
+                        OutlinedTextField(
+                            value = portalSearch,
+                            onValueChange = { portalSearch = it },
+                            placeholder = {
+                                Text(if (isKurdish) "گەڕان لە پۆرتاڵ، URL، MAC..." else "Search portal name, URL, MAC, user...")
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Search, contentDescription = null, tint = TextSecondary)
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val filterOptions = listOf(
+                                null to strings.allCategories,
+                                PortalType.STALKER to strings.sourceTypeStalker,
+                                PortalType.XTREAM to strings.sourceTypeXtream,
+                                PortalType.M3U_URL to strings.sourceTypeM3uUrl,
+                            )
+                            filterOptions.forEach { (type, label) ->
+                                FilterChip(
+                                    selected = portalTypeFilter == type,
+                                    onClick = { portalTypeFilter = type },
+                                    label = { Text(label, maxLines = 1) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                        selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                        containerColor = ObsidianSurfaceElevated,
+                                        labelColor = TextSecondary,
+                                    ),
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            items(portals, key = { it.id }) { portal ->
+            items(filteredPortals, key = { it.id }) { portal ->
                 val isCurrent = activePortal?.id == portal.id
                 PortalItemCard(
                     portal = portal,
                     isActive = isCurrent,
+                    isKurdish = isKurdish,
                     onSelect = { onSwitchPortal(portal.id) },
                     onSync = { onSyncPortal(portal) },
+                    onDuplicate = { onDuplicatePortal(portal) },
                     onEdit = { onEditPortal(portal) },
                     onDelete = { portalToDelete = portal },
                 )
@@ -607,8 +722,10 @@ private fun SettingsToggleRow(
 private fun PortalItemCard(
     portal: PortalEntity,
     isActive: Boolean,
+    isKurdish: Boolean,
     onSelect: () -> Unit,
     onSync: () -> Unit,
+    onDuplicate: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -663,6 +780,12 @@ private fun PortalItemCard(
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
                     color = MaterialTheme.colorScheme.primary,
                 )
+            } else if (portal.username.isNotBlank() && portal.type == PortalType.XTREAM) {
+                Text(
+                    text = "User: ${portal.username}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                    color = MaterialTheme.colorScheme.primary,
+                )
             }
             Spacer(Modifier.height(6.dp))
             Row(
@@ -683,6 +806,16 @@ private fun PortalItemCard(
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp),
                         )
+                    }
+                    if (portal.type != PortalType.M3U_FILE) {
+                        IconButton(onClick = onDuplicate) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = if (isKurdish) "کۆدی تر بۆ هەمان سێرڤەر" else "Add another code for same server",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
                     }
                     IconButton(onClick = onEdit) {
                         Icon(

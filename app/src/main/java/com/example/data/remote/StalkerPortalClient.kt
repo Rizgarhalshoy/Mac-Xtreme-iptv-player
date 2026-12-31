@@ -49,7 +49,6 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             "User-Agent" to ua,
             "Cookie" to buildCookieHeader(portal),
             "Accept" to "*/*",
-            "Connection" to "keep-alive",
         )
         if (!origin.isNullOrBlank()) {
             headers["Referer"] = "$origin/c/"

@@ -73,6 +73,7 @@ import com.example.localization.LocalAppLanguage
 import com.example.localization.LocalAppStrings
 import com.example.localization.stringsFor
 import com.example.ui.components.AddEditPortalDialog
+import com.example.ui.components.BulkImportPortalsDialog
 import com.example.ui.components.PinDialog
 import com.example.ui.components.QuickStreamDialog
 import com.example.ui.screens.EpgGuideScreen
@@ -152,6 +153,7 @@ fun KurdStbApp(
     val isResolvingStream by viewModel.isResolvingStream.collectAsStateWithLifecycle()
     val portalDialog by viewModel.portalDialog.collectAsStateWithLifecycle()
     val showQuickStreamDialog by viewModel.showQuickStreamDialog.collectAsStateWithLifecycle()
+    val showBulkImportDialog by viewModel.showBulkImportDialog.collectAsStateWithLifecycle()
     val mediaDetailState by viewModel.mediaDetailState.collectAsStateWithLifecycle()
 
     val liveCategoryId by viewModel.liveCategoryId.collectAsStateWithLifecycle()
@@ -303,6 +305,7 @@ fun KurdStbApp(
                                         when (tab) {
                                             MainTab.HOME -> HomeScreen(
                                                 activePortal = activePortal,
+                                                portalCount = portals.size,
                                                 liveCount = liveStreams.size,
                                                 movieCount = movieStreams.size,
                                                 seriesCount = seriesStreams.size,
@@ -398,6 +401,8 @@ fun KurdStbApp(
                         onBack = viewModel::popOverlay,
                         onSelectLanguage = viewModel::setLanguage,
                         onAddPortal = viewModel::openAddPortalDialog,
+                        onBulkImport = viewModel::openBulkImportDialog,
+                        onDuplicatePortal = viewModel::openDuplicatePortalDialog,
                         onEditPortal = viewModel::openEditPortalDialog,
                         onSwitchPortal = viewModel::switchPortal,
                         onSyncPortal = viewModel::syncPortal,
@@ -446,6 +451,9 @@ fun KurdStbApp(
                             onZapChannel = { delta -> viewModel.zapChannel(context, overlay.request.streamItemId, delta) },
                             onSelectChannel = { ch -> viewModel.playStreamItem(context, ch) },
                             onOpenExternalPlayer = { url, title -> viewModel.launchExternalPlayer(context, url, title) },
+                            onRefreshStreamLink = if (activePortal?.type == com.example.data.local.PortalType.STALKER && overlay.request.cmd.isNotBlank()) {
+                                { viewModel.refreshActivePlayerLink(overlay.request) }
+                            } else null,
                         )
                     }
                 }
@@ -469,6 +477,17 @@ fun KurdStbApp(
                         initialType = portalDialog.initialType,
                         onDismiss = viewModel::dismissPortalDialog,
                         onSaveAndSync = viewModel::saveAndSyncPortal,
+                        onSaveOnly = viewModel::savePortalOnly,
+                        onSaveAndAddAnother = viewModel::saveAndKeepAddingPortal,
+                        isKurdish = preferences.language == com.example.localization.AppLanguage.KURDISH,
+                    )
+                }
+
+                if (showBulkImportDialog) {
+                    BulkImportPortalsDialog(
+                        isKurdish = preferences.language == com.example.localization.AppLanguage.KURDISH,
+                        onDismiss = viewModel::dismissBulkImportDialog,
+                        onImport = viewModel::bulkImportPortals,
                     )
                 }
 

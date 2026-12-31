@@ -188,14 +188,139 @@ object PortalUrlHelper {
     /**
      * Returns alternative live stream format URL (.m3u8 <-> .ts) for seamless fallback.
      */
-    fun buildAlternativeLiveUrl(url: String): String? {
+    fun buildAlternativeLiveUrl(url: String): String? =
+        buildAlternativeLiveUrls(url).firstOrNull()
+
+    /**
+     * Returns all plausible alternate live stream URLs (.m3u8 <-> .ts, output=, extension=,
+     * and extensionless Xtream /live/user/pass/12345 URLs).
+     */
+    fun buildAlternativeLiveUrls(url: String): List<String> {
         val clean = url.substringBefore('?')
         val query = if (url.contains('?')) "?${url.substringAfter('?')}" else ""
-        return when {
-            clean.endsWith(".m3u8", ignoreCase = true) -> clean.dropLast(5) + ".ts" + query
-            clean.endsWith(".ts", ignoreCase = true) -> clean.dropLast(3) + ".m3u8" + query
-            else -> null
+        val out = linkedSetOf<String>()
+        when {
+            clean.endsWith(".m3u8", ignoreCase = true) -> out += clean.dropLast(5) + ".ts" + query
+            clean.endsWith(".ts", ignoreCase = true) -> out += clean.dropLast(3) + ".m3u8" + query
+            clean.contains("/live/", ignoreCase = true) && !clean.substringAfterLast('/').contains('.') -> {
+                out += "$clean.ts$query"
+                out += "$clean.m3u8$query"
+            }
         }
+        if (query.contains("output=m3u8", ignoreCase = true)) {
+            out += clean + query.replace(Regex("output=m3u8", RegexOption.IGNORE_CASE), "output=ts")
+        } else if (query.contains("output=ts", ignoreCase = true)) {
+            out += clean + query.replace(Regex("output=ts", RegexOption.IGNORE_CASE), "output=m3u8")
+        }
+        if (query.contains("extension=m3u8", ignoreCase = true)) {
+            out += clean + query.replace(Regex("extension=m3u8", RegexOption.IGNORE_CASE), "extension=ts")
+        } else if (query.contains("extension=ts", ignoreCase = true)) {
+            out += clean + query.replace(Regex("extension=ts", RegexOption.IGNORE_CASE), "extension=m3u8")
+        }
+        out.remove(url)
+        return out.toList()
+    }
+
+    /**
+     * Parses unlimited pasted lines of mixed Stalker MAC, Xtream Codes, and M3U links:
+     * - Stalker:  "http://host:8080/c | 00:1A:79:XX:XX:XX" (or space / comma / tab / semicolon)
+     * - Xtream:   full get.php/player_api.php/live URL OR "http://host:8080 | user | pass"
+     * - M3U URL:  "http://host/playlist.m3u8"
+     */
+    fun parseBulkPortals(rawText: String): List<com.example.data.local.PortalEntity> {
+        val results = mutableListOf<com.example.data.local.PortalEntity>()
+        val lines = stripInvisibleAndConvertDigits(rawText).lineSequence()
+        var stalkerIndex = 1
+        var xtreamIndex = 1
+        var m3uIndex = 1
+
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.isBlank() || line.startsWith("#")) continue
+
+            // Try pipe/semicolon/comma/tab separated formats first
+            val parts = line.split(Regex("""\s*[|;,\t]\s*""")).filter { it.isNotBlank() }
+            if (parts.size >= 3) {
+                val url = normalizeServerUrl(parts[0])
+                val user = parts[1].trim()
+                val pass = parts[2].trim()
+                if (url.isNotBlank() && user.isNotBlank() && pass.isNotBlank()) {
+                    val host = extractHost(url).ifBlank { "Xtream #$xtreamIndex" }
+                    results += com.example.data.local.PortalEntity(
+                        name = "$host #$xtreamIndex",
+                        type = com.example.data.local.PortalType.XTREAM,
+                        serverUrl = url,
+                        username = user,
+                        password = pass,
+                    )
+                    xtreamIndex++
+                    continue
+                }
+            }
+
+            if (parts.size == 2) {
+                val url = normalizeServerUrl(parts[0])
+                val mac = normalizeMacAddress(parts[1])
+                if (url.isNotBlank() && mac.isNotBlank()) {
+                    val host = extractHost(url).ifBlank { "Stalker #$stalkerIndex" }
+                    results += com.example.data.local.PortalEntity(
+                        name = "$host #$stalkerIndex",
+                        type = com.example.data.local.PortalType.STALKER,
+                        serverUrl = url,
+                        macAddress = mac,
+                    )
+                    stalkerIndex++
+                    continue
+                }
+            }
+
+            // Try space-separated "URL MAC"
+            val macInlineRegex = Regex("""(\S+)\s+([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{12})""")
+            val macMatch = macInlineRegex.find(line)
+            if (macMatch != null) {
+                val url = normalizeServerUrl(macMatch.groupValues[1])
+                val mac = normalizeMacAddress(macMatch.groupValues[2])
+                if (url.isNotBlank() && mac.isNotBlank()) {
+                    val host = extractHost(url).ifBlank { "Stalker #$stalkerIndex" }
+                    results += com.example.data.local.PortalEntity(
+                        name = "$host #$stalkerIndex",
+                        type = com.example.data.local.PortalType.STALKER,
+                        serverUrl = url,
+                        macAddress = mac,
+                    )
+                    stalkerIndex++
+                    continue
+                }
+            }
+
+            // Try full Xtream link (get.php, player_api.php, /live/user/pass/...)
+            val parsedXtream = tryParseXtreamLink(line)
+            if (parsedXtream != null) {
+                val host = extractHost(parsedXtream.serverUrl).ifBlank { "Xtream #$xtreamIndex" }
+                results += com.example.data.local.PortalEntity(
+                    name = "$host #$xtreamIndex",
+                    type = com.example.data.local.PortalType.XTREAM,
+                    serverUrl = parsedXtream.serverUrl,
+                    username = parsedXtream.username,
+                    password = parsedXtream.password,
+                )
+                xtreamIndex++
+                continue
+            }
+
+            // Fallback: standalone M3U URL
+            val normalizedUrl = normalizeServerUrl(line)
+            if (normalizedUrl.contains(".") || normalizedUrl.contains(":")) {
+                val host = extractHost(normalizedUrl).ifBlank { "M3U #$m3uIndex" }
+                results += com.example.data.local.PortalEntity(
+                    name = "$host #$m3uIndex",
+                    type = com.example.data.local.PortalType.M3U_URL,
+                    serverUrl = normalizedUrl,
+                )
+                m3uIndex++
+            }
+        }
+        return results
     }
 
     fun extractOrigin(url: String): String? {

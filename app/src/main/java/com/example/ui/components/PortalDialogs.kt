@@ -83,6 +83,9 @@ fun AddEditPortalDialog(
     initialType: PortalType,
     onDismiss: () -> Unit,
     onSaveAndSync: (PortalEntity) -> Unit,
+    onSaveOnly: ((PortalEntity) -> Unit)? = null,
+    onSaveAndAddAnother: ((PortalEntity) -> Unit)? = null,
+    isKurdish: Boolean = false,
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
@@ -108,6 +111,7 @@ fun AddEditPortalDialog(
     var passwordVisible by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var infoMessage by remember { mutableStateOf<String?>(null) }
+    var addedBatchCount by remember { mutableStateOf(0) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -508,6 +512,72 @@ fun AddEditPortalDialog(
 
                 Spacer(Modifier.height(20.dp))
 
+                fun buildValidatedPortal(): PortalEntity? {
+                    val trimmedName = name.trim().ifBlank {
+                        when (selectedType) {
+                            PortalType.STALKER -> "Stalker MAC"
+                            PortalType.XTREAM -> "Xtream Portal"
+                            PortalType.M3U_URL -> "M3U Playlist"
+                            PortalType.M3U_FILE -> localFileName.ifBlank { "Local M3U" }
+                        }
+                    }
+                    val normalizedUrl = if (selectedType != PortalType.M3U_FILE) {
+                        PortalUrlHelper.normalizeServerUrl(serverUrl)
+                    } else {
+                        ""
+                    }
+
+                    if (selectedType != PortalType.M3U_FILE && normalizedUrl.isBlank()) {
+                        errorMessage = strings.requiredFieldError
+                        return null
+                    }
+
+                    val normalizedMac = PortalUrlHelper.normalizeMacAddress(macAddress)
+                    if (selectedType == PortalType.STALKER && normalizedMac.isBlank()) {
+                        errorMessage = strings.requiredFieldError
+                        return null
+                    }
+
+                    var finalUser = username.trim()
+                    var finalPass = password.trim()
+                    var finalServer = normalizedUrl
+                    if (selectedType == PortalType.XTREAM) {
+                        val parsed = PortalUrlHelper.tryParseXtreamLink(serverUrl)
+                        if (parsed != null) {
+                            finalServer = parsed.serverUrl
+                            if (finalUser.isBlank()) finalUser = parsed.username
+                            if (finalPass.isBlank()) finalPass = parsed.password
+                        }
+                        if (finalUser.isBlank() || finalPass.isBlank()) {
+                            errorMessage = strings.requiredFieldError
+                            return null
+                        }
+                    }
+
+                    if (selectedType == PortalType.M3U_FILE && localFileUri.isBlank()) {
+                        errorMessage = strings.noFileSelected
+                        return null
+                    }
+
+                    return (editingPortal ?: PortalEntity(
+                        name = trimmedName,
+                        type = selectedType,
+                        serverUrl = finalServer,
+                    )).copy(
+                        name = trimmedName,
+                        type = selectedType,
+                        serverUrl = finalServer,
+                        macAddress = normalizedMac,
+                        username = finalUser,
+                        password = finalPass,
+                        epgUrl = epgUrl.trim(),
+                        localFileUri = localFileUri,
+                        deviceSn = deviceSn.trim(),
+                        deviceId = deviceId.trim(),
+                        customEndpointPath = customEndpointPath.trim(),
+                    )
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -524,70 +594,7 @@ fun AddEditPortalDialog(
                     }
                     Button(
                         onClick = {
-                            val trimmedName = name.trim().ifBlank {
-                                when (selectedType) {
-                                    PortalType.STALKER -> "Stalker MAC"
-                                    PortalType.XTREAM -> "Xtream Portal"
-                                    PortalType.M3U_URL -> "M3U Playlist"
-                                    PortalType.M3U_FILE -> localFileName.ifBlank { "Local M3U" }
-                                }
-                            }
-                            val normalizedUrl = if (selectedType != PortalType.M3U_FILE) {
-                                PortalUrlHelper.normalizeServerUrl(serverUrl)
-                            } else {
-                                ""
-                            }
-
-                            if (selectedType != PortalType.M3U_FILE && normalizedUrl.isBlank()) {
-                                errorMessage = strings.requiredFieldError
-                                return@Button
-                            }
-
-                            val normalizedMac = PortalUrlHelper.normalizeMacAddress(macAddress)
-                            if (selectedType == PortalType.STALKER && normalizedMac.isBlank()) {
-                                errorMessage = strings.requiredFieldError
-                                return@Button
-                            }
-
-                            var finalUser = username.trim()
-                            var finalPass = password.trim()
-                            var finalServer = normalizedUrl
-                            if (selectedType == PortalType.XTREAM) {
-                                val parsed = PortalUrlHelper.tryParseXtreamLink(serverUrl)
-                                if (parsed != null) {
-                                    finalServer = parsed.serverUrl
-                                    if (finalUser.isBlank()) finalUser = parsed.username
-                                    if (finalPass.isBlank()) finalPass = parsed.password
-                                }
-                                if (finalUser.isBlank() || finalPass.isBlank()) {
-                                    errorMessage = strings.requiredFieldError
-                                    return@Button
-                                }
-                            }
-
-                            if (selectedType == PortalType.M3U_FILE && localFileUri.isBlank()) {
-                                errorMessage = strings.noFileSelected
-                                return@Button
-                            }
-
-                            val entity = (editingPortal ?: PortalEntity(
-                                name = trimmedName,
-                                type = selectedType,
-                                serverUrl = finalServer,
-                            )).copy(
-                                name = trimmedName,
-                                type = selectedType,
-                                serverUrl = finalServer,
-                                macAddress = normalizedMac,
-                                username = finalUser,
-                                password = finalPass,
-                                epgUrl = epgUrl.trim(),
-                                localFileUri = localFileUri,
-                                deviceSn = deviceSn.trim(),
-                                deviceId = deviceId.trim(),
-                                customEndpointPath = customEndpointPath.trim(),
-                            )
-                            onSaveAndSync(entity)
+                            buildValidatedPortal()?.let(onSaveAndSync)
                         },
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -600,6 +607,203 @@ fun AddEditPortalDialog(
                             .testTag("save_portal_button"),
                     ) {
                         Text(strings.connectAndSync)
+                    }
+                }
+                if (onSaveOnly != null || onSaveAndAddAnother != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (onSaveOnly != null) {
+                            TextButton(
+                                onClick = {
+                                    buildValidatedPortal()?.let(onSaveOnly)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("save_portal_only_button"),
+                            ) {
+                                Text(strings.save, color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        if (onSaveAndAddAnother != null && (editingPortal == null || editingPortal.id == 0L)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val built = buildValidatedPortal() ?: return@OutlinedButton
+                                    onSaveAndAddAnother(built)
+                                    addedBatchCount++
+                                    // Keep serverUrl & type so adding more MACs/codes on the same portal is effortless!
+                                    name = ""
+                                    macAddress = ""
+                                    username = ""
+                                    password = ""
+                                    errorMessage = null
+                                    infoMessage = if (isKurdish) {
+                                        "پاشەکەوت کرا (#$addedBatchCount)! کۆدی/MAC ی تر بنووسە."
+                                    } else {
+                                        "Saved (#$addedBatchCount)! Enter the next code or MAC."
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .weight(1.4f)
+                                    .height(48.dp)
+                                    .testTag("save_and_add_another_button"),
+                            ) {
+                                Text(
+                                    text = if (isKurdish) "+ دانەیەکی تر" else "Save & Add +1",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun BulkImportPortalsDialog(
+    isKurdish: Boolean,
+    onDismiss: () -> Unit,
+    onImport: (String) -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val clipboardManager = LocalClipboardManager.current
+    var rawText by remember { mutableStateOf("") }
+    val previewList = remember(rawText) {
+        if (rawText.isBlank()) emptyList() else PortalUrlHelper.parseBulkPortals(rawText)
+    }
+    val stalkerCount = previewList.count { it.type == PortalType.STALKER }
+    val xtreamCount = previewList.count { it.type == PortalType.XTREAM }
+    val m3uCount = previewList.count { it.type == PortalType.M3U_URL }
+
+    val textFieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = MaterialTheme.colorScheme.primary,
+        unfocusedBorderColor = ObsidianBorder,
+        focusedContainerColor = ObsidianSurfaceElevated,
+        unfocusedContainerColor = ObsidianSurfaceElevated,
+        focusedTextColor = TextPrimary,
+        unfocusedTextColor = TextPrimary,
+    )
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = ObsidianSurface,
+            border = BorderStroke(1.dp, ObsidianBorder),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 24.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (isKurdish) "هاوردەکردنی بێ سنووری کۆد و لینک" else "Bulk Import Codes & Links",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = TextPrimary,
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = strings.close, tint = TextSecondary)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (isKurdish) {
+                        "هەر دێڕێک پۆرتاڵێک (بێ سنوور):\n• Stalker: http://host:8080/c | 00:1A:79:XX:XX:XX\n• Xtream: http://host:8080 | user | pass  (یان لینکی get.php)\n• M3U: http://host/list.m3u8"
+                    } else {
+                        "One entry per line (unlimited portals):\n• Stalker: http://host:8080/c | 00:1A:79:XX:XX:XX\n• Xtream: http://host:8080 | user | pass (or full get.php URL)\n• M3U: http://host/list.m3u8"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = rawText,
+                    onValueChange = { rawText = it },
+                    placeholder = {
+                        Text(
+                            "http://server1.com:8080/c | 00:1A:79:11:22:33\nhttp://server2.com:8080 | user | pass",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFamily),
+                            color = TextTertiary,
+                        )
+                    },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFamily),
+                    minLines = 5,
+                    maxLines = 10,
+                    colors = textFieldColors,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("bulk_import_input"),
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    TextButton(
+                        onClick = {
+                            val pasted = clipboardManager.getText()?.text.orEmpty()
+                            if (pasted.isNotBlank()) {
+                                rawText = if (rawText.isBlank()) pasted else "$rawText\n$pasted"
+                            }
+                        },
+                    ) {
+                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.smartPasteLabel)
+                    }
+                    if (previewList.isNotEmpty()) {
+                        Text(
+                            text = "MAC: $stalkerCount • XT: $xtreamCount • M3U: $m3uCount",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                            color = OnlineEmerald,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, ObsidianBorder),
+                        modifier = Modifier.weight(1f).height(48.dp),
+                    ) {
+                        Text(strings.cancel, color = TextSecondary)
+                    }
+                    Button(
+                        onClick = { onImport(rawText) },
+                        enabled = previewList.isNotEmpty(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .height(48.dp)
+                            .testTag("bulk_import_confirm_button"),
+                    ) {
+                        Text(
+                            if (isKurdish) "زیادکردنی (${previewList.size})" else "Import (${previewList.size})"
+                        )
                     }
                 }
             }

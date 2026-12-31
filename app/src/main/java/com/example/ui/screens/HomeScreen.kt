@@ -89,6 +89,7 @@ import com.example.ui.viewmodel.MainTab
 @Composable
 fun HomeScreen(
     activePortal: PortalEntity?,
+    portalCount: Int = 0,
     liveCount: Int,
     movieCount: Int,
     seriesCount: Int,
@@ -175,6 +176,7 @@ fun HomeScreen(
         item {
             HeroPortalCard(
                 activePortal = activePortal,
+                portalCount = portalCount,
                 liveCount = liveCount,
                 movieCount = movieCount,
                 seriesCount = seriesCount,
@@ -348,6 +350,7 @@ fun HomeScreen(
 @Composable
 private fun HeroPortalCard(
     activePortal: PortalEntity?,
+    portalCount: Int,
     liveCount: Int,
     movieCount: Int,
     seriesCount: Int,
@@ -482,7 +485,45 @@ private fun HeroPortalCard(
                             }
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Surface(
+                                onClick = onAddPortal,
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                                modifier = Modifier.testTag("home_quick_add_portal_button"),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = strings.addPortal,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = onOpenSettings,
+                                shape = RoundedCornerShape(10.dp),
+                                color = ObsidianBg.copy(alpha = 0.65f),
+                                border = BorderStroke(1.dp, ObsidianBorder),
+                                modifier = Modifier.testTag("home_switch_portals_button"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = "${strings.portals} ($portalCount)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextPrimary,
+                                    )
+                                }
+                            }
                             Surface(
                                 onClick = onSyncPortal,
                                 shape = RoundedCornerShape(10.dp),
