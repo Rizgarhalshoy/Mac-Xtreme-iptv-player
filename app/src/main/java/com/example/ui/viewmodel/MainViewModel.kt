@@ -18,6 +18,7 @@ import com.example.data.local.PreferencesRepository
 import com.example.data.local.StreamItemEntity
 import com.example.data.local.WatchHistoryEntity
 import com.example.data.remote.EpisodeItem
+import com.example.data.remote.PortalUrlHelper
 import com.example.data.remote.VodDetailInfo
 import com.example.data.repository.IptvRepository
 import com.example.localization.AppLanguage
@@ -86,6 +87,14 @@ data class MediaDetailState(
     val detail: VodDetailInfo? = null,
     val selectedSeason: Int = 1,
     val error: String? = null,
+)
+
+data class SyncErrorInfo(
+    val portal: PortalEntity,
+    val normalizedUrl: String,
+    val friendlyMessage: String,
+    val rawError: String,
+    val alternateSchemeUrl: String?,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -166,6 +175,9 @@ class MainViewModel(
 
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    private val _syncError = MutableStateFlow<SyncErrorInfo?>(null)
+    val syncError: StateFlow<SyncErrorInfo?> = _syncError.asStateFlow()
 
     private val _portalDialog = MutableStateFlow(PortalDialogState())
     val portalDialog: StateFlow<PortalDialogState> = _portalDialog.asStateFlow()
@@ -379,20 +391,50 @@ class MainViewModel(
     fun openQuickStreamDialog() { _showQuickStreamDialog.value = true }
     fun dismissQuickStreamDialog() { _showQuickStreamDialog.value = false }
 
+    fun dismissSyncError() {
+        _syncError.value = null
+    }
+
+    fun retryWithAlternateScheme(portal: PortalEntity, alternateUrl: String) {
+        _syncError.value = null
+        saveAndSyncPortal(portal.copy(serverUrl = alternateUrl))
+    }
+
     fun saveAndSyncPortal(portal: PortalEntity) {
         _portalDialog.value = PortalDialogState(visible = false)
+        _syncError.value = null
         _isSyncing.value = true
-        val strings = stringsFor(preferences.value.language)
+        val language = preferences.value.language
+        val strings = stringsFor(language)
+        val normalizedUrl = if (portal.type != PortalType.M3U_FILE) {
+            PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+        } else {
+            portal.localFileUri
+        }
+        val normalizedPortal = portal.copy(
+            serverUrl = if (portal.type != PortalType.M3U_FILE) normalizedUrl else portal.serverUrl,
+            macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
+        )
         viewModelScope.launch {
             runCatching {
-                val summary = repository.savePortalAndSync(portal, preferences.value.userAgent)
+                val summary = repository.savePortalAndSync(normalizedPortal, preferences.value.userAgent)
                 prefsRepo.setActivePortalId(summary.portal.id)
                 resetFilters()
                 summary
             }.onSuccess { summary ->
                 _messages.tryEmit(strings.syncSuccess(summary.liveCount, summary.movieCount, summary.seriesCount))
             }.onFailure { err ->
-                _messages.tryEmit(strings.syncFailed(err.message ?: strings.unknown))
+                val friendly = formatNetworkError(err, normalizedUrl, language)
+                _syncError.value = SyncErrorInfo(
+                    portal = normalizedPortal,
+                    normalizedUrl = normalizedUrl,
+                    friendlyMessage = friendly,
+                    rawError = "${err::class.java.simpleName}: ${err.message.orEmpty()}",
+                    alternateSchemeUrl = if (normalizedPortal.type != PortalType.M3U_FILE) {
+                        PortalUrlHelper.toggleHttpScheme(normalizedUrl)
+                    } else null,
+                )
+                _messages.tryEmit(strings.syncFailed(friendly))
             }
             _isSyncing.value = false
         }
@@ -412,17 +454,90 @@ class MainViewModel(
 
     fun syncPortal(portal: PortalEntity) {
         if (_isSyncing.value) return
+        _syncError.value = null
         _isSyncing.value = true
-        val strings = stringsFor(preferences.value.language)
+        val language = preferences.value.language
+        val strings = stringsFor(language)
+        val normalizedUrl = if (portal.type != PortalType.M3U_FILE) {
+            PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+        } else {
+            portal.localFileUri
+        }
         viewModelScope.launch {
             runCatching {
                 repository.syncPortal(portal, preferences.value.userAgent)
             }.onSuccess { summary ->
                 _messages.tryEmit(strings.syncSuccess(summary.liveCount, summary.movieCount, summary.seriesCount))
             }.onFailure { err ->
-                _messages.tryEmit(strings.syncFailed(err.message ?: strings.unknown))
+                val friendly = formatNetworkError(err, normalizedUrl, language)
+                _syncError.value = SyncErrorInfo(
+                    portal = portal.copy(
+                        serverUrl = if (portal.type != PortalType.M3U_FILE) normalizedUrl else portal.serverUrl,
+                    ),
+                    normalizedUrl = normalizedUrl,
+                    friendlyMessage = friendly,
+                    rawError = "${err::class.java.simpleName}: ${err.message.orEmpty()}",
+                    alternateSchemeUrl = if (portal.type != PortalType.M3U_FILE) {
+                        PortalUrlHelper.toggleHttpScheme(normalizedUrl)
+                    } else null,
+                )
+                _messages.tryEmit(strings.syncFailed(friendly))
             }
             _isSyncing.value = false
+        }
+    }
+
+    private fun formatNetworkError(err: Throwable, url: String, language: AppLanguage): String {
+        val msg = err.message.orEmpty()
+        val isNxDomain = msg.contains("NXDOMAIN", ignoreCase = true) ||
+            msg.contains("does not exist", ignoreCase = true)
+        val isNoDnsAccess = msg.contains("no internet or restricted network", ignoreCase = true)
+        val isUnknownHost = err is java.net.UnknownHostException ||
+            msg.contains("Unable to resolve host", ignoreCase = true) ||
+            msg.contains("No address associated with hostname", ignoreCase = true)
+        val isTimeout = err is java.net.SocketTimeoutException ||
+            msg.contains("timeout", ignoreCase = true)
+        val isRefused = err is java.net.ConnectException ||
+            msg.contains("Connection refused", ignoreCase = true)
+        val isSsl = err is javax.net.ssl.SSLException ||
+            msg.contains("SSL", ignoreCase = true) ||
+            msg.contains("certificate", ignoreCase = true)
+        val isCloudflare = msg.contains("cloudflare", ignoreCase = true)
+        val isAuth = msg.contains("Authentication failed", ignoreCase = true) ||
+            msg.contains("Empty handshake token", ignoreCase = true)
+        val isHttp403 = msg.startsWith("HTTP 403")
+        val isHttp404 = msg.startsWith("HTTP 404")
+        val isHttp401 = msg.startsWith("HTTP 401")
+
+        return when (language) {
+            AppLanguage.KURDISH -> when {
+                isNxDomain -> "ئەم دۆمەینە بوونی نییە یان لەکارکەوتووە ($url). ڕاستیی لینکەکە بپشکنە یان لینکی نوێ لە فرۆشیارەکەت وەربگرە."
+                isNoDnsAccess -> "ئەم ئامێرە/ئیمولەیتەرە ناتوانێت بگاتە DNS یان ئینتەرنێت سنووردارە. تکایە ئەپەکە لەسەر مۆبایل یان تیڤی ڕاستەقینە تاقیبکەرەوە."
+                isUnknownHost -> "ناونیشانی سێرڤەر نەدۆزرایەوە ($url). ئینتەرنێت، VPN، یان ڕاستیی لینکەکە بپشکنە."
+                isTimeout -> "سێرڤەر وەڵامی نەدایەوە (Timeout). سێرڤەرەکە خاوە یان داخراوە."
+                isRefused -> "پەیوەندی لە لایەن سێرڤەرەوە ڕەتکرایەوە. پۆرت یان http/https بپشکنە."
+                isSsl -> "کێشەی SSL/HTTPS لەگەڵ سێرڤەر. تکایە بە http:// تاقیبکەرەوە."
+                isCloudflare -> "سێرڤەر بە پاراستنی Cloudflare بلۆک کراوە."
+                isHttp401 -> "ناوی بەکارهێنەر، وشەی نهێنی، یان MAC ڕەتکرایەوە (HTTP 401)."
+                isHttp403 -> "سێرڤەر ڕێگەی بە پەیوەندییەکە نەدا (HTTP 403). VPN یان MAC بپشکنە."
+                isHttp404 -> "لینکی API لەسەر سێرڤەر نەدۆزرایەوە (HTTP 404). لینک یان جۆری پۆرتاڵەکە بپشکنە."
+                isAuth -> "چوونەژوورەوە سەرکەوتوو نەبوو. یوزەر/پاسوۆرد یان MAC بپشکنە."
+                else -> msg.ifBlank { "هەڵەی پەیوەندی" }
+            }
+            AppLanguage.ENGLISH -> when {
+                isNxDomain -> "This domain does not exist or is offline ($url). Double-check spelling or ask your IPTV provider for the updated portal URL."
+                isNoDnsAccess -> "This device or preview emulator cannot reach DNS / the internet. Install the APK on your real Android phone or TV to connect to live servers."
+                isUnknownHost -> "Cannot resolve server hostname ($url). Check internet, URL spelling, or try a VPN (your ISP may be blocking it)."
+                isTimeout -> "Connection timed out. The server is slow, offline, or blocked on your network."
+                isRefused -> "Connection refused by server. Double-check the port and http/https."
+                isSsl -> "SSL/HTTPS certificate error. Try switching to http:// instead."
+                isCloudflare -> "Server is blocked by Cloudflare protection."
+                isHttp401 -> "Unauthorized (HTTP 401). Check your username, password, or MAC address."
+                isHttp403 -> "Access denied (HTTP 403). Your IP, User-Agent, or MAC may be blocked—try a VPN or check provider details."
+                isHttp404 -> "Portal API endpoint not found (HTTP 404). Check the server URL, port, and portal type."
+                isAuth -> "Authentication failed. Verify your credentials or active MAC address with your provider."
+                else -> msg.ifBlank { "Connection error" }
+            }
         }
     }
 

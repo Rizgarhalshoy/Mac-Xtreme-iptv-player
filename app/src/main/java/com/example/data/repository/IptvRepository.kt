@@ -11,6 +11,7 @@ import com.example.data.local.PortalType
 import com.example.data.local.StreamItemEntity
 import com.example.data.local.WatchHistoryEntity
 import com.example.data.remote.M3uParser
+import com.example.data.remote.PortalUrlHelper
 import com.example.data.remote.StalkerPortalClient
 import com.example.data.remote.VodDetailInfo
 import com.example.data.remote.XmltvParser
@@ -21,6 +22,11 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.ConnectException
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 data class SyncSummary(
     val portal: PortalEntity,
@@ -58,13 +64,19 @@ class IptvRepository(
 
     suspend fun savePortalAndSync(portal: PortalEntity, userAgent: String): SyncSummary =
         withContext(Dispatchers.IO) {
-            val savedId = if (portal.id == 0L) {
-                dao.insertPortal(portal)
+            val normalizedPortal = portal.copy(
+                serverUrl = if (portal.type != PortalType.M3U_FILE) {
+                    PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+                } else portal.serverUrl,
+                macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
+            )
+            val savedId = if (normalizedPortal.id == 0L) {
+                dao.insertPortal(normalizedPortal)
             } else {
-                dao.updatePortal(portal)
-                portal.id
+                dao.updatePortal(normalizedPortal)
+                normalizedPortal.id
             }
-            val current = portal.copy(id = savedId)
+            val current = normalizedPortal.copy(id = savedId)
             syncPortal(current, userAgent)
         }
 
@@ -74,15 +86,20 @@ class IptvRepository(
             val favMovies = dao.getFavoriteRemoteIds(portal.id, ContentType.MOVIE).toSet()
             val favSeries = dao.getFavoriteRemoteIds(portal.id, ContentType.SERIES).toSet()
 
-            var updatedPortal = portal
+            var updatedPortal = portal.copy(
+                serverUrl = if (portal.type != PortalType.M3U_FILE) {
+                    PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+                } else portal.serverUrl,
+                macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
+            )
             val categories: List<CategoryEntity>
             val streams: List<StreamItemEntity>
-            var epgToLoad: String? = portal.epgUrl.takeIf { it.isNotBlank() }
+            var epgToLoad: String? = updatedPortal.epgUrl.takeIf { it.isNotBlank() }
 
-            when (portal.type) {
+            when (updatedPortal.type) {
                 PortalType.XTREAM -> {
                     val res = xtreamClient.syncCatalog(
-                        portal = portal,
+                        portal = updatedPortal,
                         userAgent = userAgent,
                         favoriteLiveIds = favLive,
                         favoriteMovieIds = favMovies,
@@ -90,21 +107,25 @@ class IptvRepository(
                     )
                     categories = res.categories
                     streams = res.streams
-                    updatedPortal = portal.copy(
+                    val resolvedUrl = res.resolvedServerUrl.ifBlank { updatedPortal.serverUrl }
+                    updatedPortal = updatedPortal.copy(
+                        serverUrl = resolvedUrl,
                         status = res.accountInfo.status,
                         expiryDate = res.accountInfo.expiryDate,
                         maxConnections = res.accountInfo.maxConnections,
                         activeConnections = res.accountInfo.activeConnections,
                     )
                     if (epgToLoad.isNullOrBlank()) {
-                        val base = portal.serverUrl.trim().trimEnd('/')
-                        epgToLoad = "$base/xmltv.php?username=${portal.username}&password=${portal.password}"
+                        val base = updatedPortal.serverUrl.trim().trimEnd('/')
+                        val u = URLEncoder.encode(updatedPortal.username, "UTF-8")
+                        val p = URLEncoder.encode(updatedPortal.password, "UTF-8")
+                        epgToLoad = "$base/xmltv.php?username=$u&password=$p"
                     }
                 }
 
                 PortalType.STALKER -> {
                     val res = stalkerClient.syncCatalog(
-                        portal = portal,
+                        portal = updatedPortal,
                         userAgent = userAgent,
                         favoriteLiveIds = favLive,
                         favoriteMovieIds = favMovies,
@@ -112,34 +133,35 @@ class IptvRepository(
                     )
                     categories = res.categories
                     streams = res.streams
-                    updatedPortal = portal.copy(
+                    val workingOrigin = PortalUrlHelper.extractOrigin(res.workingEndpoint)
+                    val nextUrl = if (!workingOrigin.isNullOrBlank() &&
+                        !updatedPortal.serverUrl.startsWith(workingOrigin, ignoreCase = true)
+                    ) {
+                        workingOrigin
+                    } else {
+                        updatedPortal.serverUrl
+                    }
+                    updatedPortal = updatedPortal.copy(
+                        serverUrl = nextUrl,
                         status = res.status,
                         expiryDate = res.expiryDate,
                     )
                 }
 
                 PortalType.M3U_URL -> {
-                    val req = Request.Builder()
-                        .url(portal.serverUrl.trim())
-                        .header("User-Agent", userAgent)
-                        .build()
-                    val parsed = okHttpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException("HTTP ${resp.code}")
-                        }
-                        val bytes = resp.body?.bytes() ?: ByteArray(0)
-                        M3uParser.parse(
-                            portalId = portal.id,
-                            inputStream = ByteArrayInputStream(bytes),
-                            favoriteLiveIds = favLive,
-                            favoriteMovieIds = favMovies,
-                            favoriteSeriesIds = favSeries,
-                        )
-                    }
+                    val (resolvedUrl, parsed) = fetchAndParseM3uUrl(
+                        portalId = portal.id,
+                        rawUrl = updatedPortal.serverUrl,
+                        userAgent = userAgent,
+                        favLive = favLive,
+                        favMovies = favMovies,
+                        favSeries = favSeries,
+                    )
                     categories = parsed.categories
                     streams = parsed.streams
                     if (epgToLoad.isNullOrBlank()) epgToLoad = parsed.epgUrl
-                    updatedPortal = portal.copy(
+                    updatedPortal = updatedPortal.copy(
+                        serverUrl = resolvedUrl,
                         status = "Active",
                         epgUrl = epgToLoad.orEmpty(),
                     )
@@ -194,6 +216,79 @@ class IptvRepository(
                 seriesCount = seriesCount,
             )
         }
+
+    private fun fetchAndParseM3uUrl(
+        portalId: Long,
+        rawUrl: String,
+        userAgent: String,
+        favLive: Set<String>,
+        favMovies: Set<String>,
+        favSeries: Set<String>,
+    ): Pair<String, com.example.data.remote.M3uParseResult> {
+        val normalized = PortalUrlHelper.normalizeServerUrl(rawUrl)
+        val urlCandidates = buildList {
+            add(normalized)
+            PortalUrlHelper.toggleHttpScheme(normalized)?.let { add(it) }
+        }.distinct()
+        val uaCandidates = listOf(
+            "IPTVSmartersPro",
+            userAgent.ifBlank { "IPTVSmartersPro" },
+            "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
+        ).distinct()
+
+        var lastError: Throwable? = null
+        for (url in urlCandidates) {
+            for (ua in uaCandidates) {
+                try {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", ua)
+                        .header("Accept", "*/*")
+                        .build()
+                    val parsed = okHttpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IOException("HTTP ${resp.code}")
+                        }
+                        val bytes = resp.body?.bytes() ?: ByteArray(0)
+                        if (bytes.isEmpty()) {
+                            throw IllegalStateException("Empty M3U playlist response")
+                        }
+                        val head = String(bytes, 0, minOf(bytes.size, 256), Charsets.UTF_8).trim().lowercase()
+                        if (head.startsWith("<!doctype html") || head.startsWith("<html")) {
+                            throw IllegalStateException("Server returned HTML instead of an M3U playlist")
+                        }
+                        val result = M3uParser.parse(
+                            portalId = portalId,
+                            inputStream = ByteArrayInputStream(bytes),
+                            favoriteLiveIds = favLive,
+                            favoriteMovieIds = favMovies,
+                            favoriteSeriesIds = favSeries,
+                        )
+                        if (result.streams.isEmpty()) {
+                            throw IllegalStateException("No playable channels found in M3U playlist")
+                        }
+                        result
+                    }
+                    return url to parsed
+                } catch (e: UnknownHostException) {
+                    throw e
+                } catch (e: SSLException) {
+                    lastError = e
+                    break
+                } catch (e: ConnectException) {
+                    lastError = e
+                    break
+                } catch (e: Throwable) {
+                    lastError = e
+                    val msg = e.message.orEmpty()
+                    if (!msg.startsWith("HTTP 401") && !msg.startsWith("HTTP 403") && !msg.startsWith("HTTP 406")) {
+                        throw e
+                    }
+                }
+            }
+        }
+        throw (lastError ?: IllegalStateException("Failed to download M3U playlist"))
+    }
 
     suspend fun refreshXmltvEpg(portalId: Long, epgUrl: String, userAgent: String): Int =
         withContext(Dispatchers.IO) {

@@ -31,6 +31,12 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +52,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -76,11 +83,14 @@ import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.PortalsSettingsScreen
 import com.example.ui.screens.VodGridScreen
 import com.example.ui.theme.KurdStbTheme
+import com.example.ui.theme.ErrorRose
+import com.example.ui.theme.MonoFamily
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.TextTertiary
 import com.example.ui.viewmodel.AppOverlayScreen
 import com.example.ui.viewmodel.MainTab
 import com.example.ui.viewmodel.MainViewModel
@@ -138,6 +148,7 @@ fun KurdStbApp(
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val currentOverlay by viewModel.currentOverlay.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
+    val syncError by viewModel.syncError.collectAsStateWithLifecycle()
     val isResolvingStream by viewModel.isResolvingStream.collectAsStateWithLifecycle()
     val portalDialog by viewModel.portalDialog.collectAsStateWithLifecycle()
     val showQuickStreamDialog by viewModel.showQuickStreamDialog.collectAsStateWithLifecycle()
@@ -383,6 +394,7 @@ fun KurdStbApp(
                         preferences = preferences,
                         portals = portals,
                         activePortal = activePortal,
+                        isSyncing = isSyncing,
                         onBack = viewModel::popOverlay,
                         onSelectLanguage = viewModel::setLanguage,
                         onAddPortal = viewModel::openAddPortalDialog,
@@ -473,6 +485,87 @@ fun KurdStbApp(
                         expectedPin = preferences.parentalPin,
                         onDismiss = viewModel::dismissUnlockDialog,
                         onSuccess = { viewModel.confirmUnlockCategory(catId) },
+                    )
+                }
+
+                syncError?.let { err ->
+                    val isKurdish = preferences.language == com.example.localization.AppLanguage.KURDISH
+                    val altUrl = err.alternateSchemeUrl
+                    val altSchemeLabel = if (altUrl?.startsWith("https://", true) == true) "HTTPS" else "HTTP"
+                    AlertDialog(
+                        onDismissRequest = viewModel::dismissSyncError,
+                        containerColor = ObsidianSurface,
+                        title = {
+                            Text(
+                                text = if (isKurdish) "سێنککردن سەرکەوتوو نەبوو" else "Sync Failed",
+                                color = ErrorRose,
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                        },
+                        text = {
+                            Column {
+                                Text(
+                                    text = err.friendlyMessage,
+                                    color = TextPrimary,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                if (err.normalizedUrl.isNotBlank()) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Text(
+                                        text = err.normalizedUrl,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (err.rawError.isNotBlank()) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = err.rawError,
+                                        color = TextTertiary,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (altUrl != null) {
+                                    Spacer(Modifier.height(12.dp))
+                                    TextButton(
+                                        onClick = { viewModel.retryWithAlternateScheme(err.portal, altUrl) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = if (isKurdish) "تاقیکردنەوە بە $altSchemeLabel" else "Try switching to $altSchemeLabel",
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    viewModel.dismissSyncError()
+                                    viewModel.syncPortal(err.portal)
+                                },
+                            ) {
+                                Text(strings.retry)
+                            }
+                        },
+                        dismissButton = {
+                            Row {
+                                TextButton(
+                                    onClick = {
+                                        viewModel.dismissSyncError()
+                                        viewModel.openEditPortalDialog(err.portal)
+                                    },
+                                ) {
+                                    Text(strings.edit, color = MaterialTheme.colorScheme.primary)
+                                }
+                                TextButton(onClick = viewModel::dismissSyncError) {
+                                    Text(strings.close, color = TextSecondary)
+                                }
+                            }
+                        },
                     )
                 }
             }

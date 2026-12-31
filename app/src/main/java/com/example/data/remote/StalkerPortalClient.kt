@@ -11,7 +11,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 data class StalkerSyncResult(
     val status: String,
@@ -29,10 +34,10 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
     private fun normalizedMac(mac: String): String =
         PortalUrlHelper.normalizeMacAddress(mac)
 
-    private fun buildCookieHeader(portal: PortalEntity): String {
+    private fun buildCookieHeader(portal: PortalEntity, encodeMac: Boolean = true): String {
         val mac = normalizedMac(portal.macAddress)
-        val macEncoded = URLEncoder.encode(mac, "UTF-8")
-        return "mac=$macEncoded; stb_lang=en; timezone=UTC"
+        val macValue = if (encodeMac) URLEncoder.encode(mac, "UTF-8") else mac
+        return "mac=$macValue; stb_lang=en; timezone=UTC"
     }
 
     fun buildStreamHeaders(portal: PortalEntity, userAgent: String): Map<String, String> {
@@ -59,6 +64,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         token: String? = null,
         userAgent: String,
         includeJsFlag: Boolean = true,
+        encodeMacCookie: Boolean = true,
     ): String = withContext(Dispatchers.IO) {
         val sep = if (endpoint.contains('?')) '&' else '?'
         val flag = if (includeJsFlag && !query.contains("JsHttpRequest")) "&JsHttpRequest=1-xml" else ""
@@ -72,7 +78,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             .header("User-Agent", ua)
             .header("X-User-Agent", "Model: MAG254; Link: WiFi")
             .header("Accept", "*/*")
-            .header("Cookie", buildCookieHeader(portal))
+            .header("Cookie", buildCookieHeader(portal, encodeMac = encodeMacCookie))
         if (!origin.isNullOrBlank()) {
             builder.header("Referer", "$origin/c/")
         }
@@ -80,65 +86,134 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             builder.header("Authorization", "Bearer $token")
         }
         okHttpClient.newCall(builder.build()).execute().use { resp ->
+            val bodyText = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code}")
+                val snippet = bodyText
+                    .replace(Regex("<[^>]+>"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                    .take(100)
+                val suffix = if (snippet.isNotBlank() && !snippet.equals("null", true)) " ($snippet)" else ""
+                throw IOException("HTTP ${resp.code}$suffix")
             }
-            resp.body?.string().orEmpty()
+            bodyText
         }
     }
 
     private fun parseJsonSafely(raw: String): JSONObject {
-        val cleaned = raw
-            .removePrefix("\uFEFF")
-            .trim()
-            .let { text ->
-                val start = text.indexOf('{')
-                val end = text.lastIndexOf('}')
-                if (start >= 0 && end > start) text.substring(start, end + 1) else text
-            }
+        val trimmed = raw.removePrefix("\uFEFF").trim()
+        if (trimmed.isEmpty()) {
+            throw IllegalStateException("Empty response from portal")
+        }
+        val cleaned = trimmed.let { text ->
+            val start = text.indexOf('{')
+            val end = text.lastIndexOf('}')
+            if (start >= 0 && end > start) text.substring(start, end + 1) else text
+        }
+        if (!cleaned.startsWith("{")) {
+            val preview = trimmed
+                .replace(Regex("<[^>]+>"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(100)
+            throw IllegalStateException(
+                if (trimmed.contains("cloudflare", true) || trimmed.contains("cf-ray", true)) {
+                    "Portal blocked by Cloudflare protection"
+                } else {
+                    "Portal returned non-JSON response: $preview"
+                }
+            )
+        }
         return JSONObject(cleaned)
     }
 
     /**
-     * Automatically probes all common Stalker/Ministra endpoint URLs until one succeeds.
+     * Automatically probes common Stalker/Ministra endpoint URLs until one succeeds.
+     * Fast-fails on UnknownHostException and automatically tries the alternate scheme (http <-> https)
+     * on SSL/connection errors without disabling TLS verification.
      */
     suspend fun handshake(portal: PortalEntity, userAgent: String): Pair<String, String> {
         val cachedEndpoint = endpointCache[portal.id]
-        val candidates = buildList {
-            if (!cachedEndpoint.isNullOrBlank()) add(cachedEndpoint)
-            addAll(PortalUrlHelper.buildStalkerEndpoints(portal.serverUrl, portal.customEndpointPath))
-        }.distinct()
+        val baseUrls = buildList {
+            add(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
+            PortalUrlHelper.toggleHttpScheme(portal.serverUrl)?.let { add(it) }
+        }.filter { it.isNotBlank() }.distinct()
 
         var lastError: Throwable? = null
         val snParam = if (portal.deviceSn.isNotBlank()) "&sn=${URLEncoder.encode(portal.deviceSn, "UTF-8")}" else ""
         val devParam = if (portal.deviceId.isNotBlank()) "&device_id=${URLEncoder.encode(portal.deviceId, "UTF-8")}" else ""
 
-        for (endpoint in candidates) {
-            for (useJsFlag in listOf(true, false)) {
-                try {
-                    val body = executeRaw(
-                        endpoint = endpoint,
-                        portal = portal,
-                        query = "type=stb&action=handshake&token=$snParam$devParam",
-                        userAgent = userAgent,
-                        includeJsFlag = useJsFlag,
-                    )
-                    val json = parseJsonSafely(body)
-                    val js = json.optJSONObject("js")
-                    val token = js?.optString("token").orEmpty()
-                    if (token.isNotBlank()) {
-                        tokenCache[portal.id] = token
-                        endpointCache[portal.id] = endpoint
-                        return endpoint to token
+        for ((urlIdx, baseUrl) in baseUrls.withIndex()) {
+            val candidates = buildList {
+                if (urlIdx == 0 && !cachedEndpoint.isNullOrBlank()) add(cachedEndpoint)
+                addAll(PortalUrlHelper.buildStalkerEndpoints(baseUrl, portal.customEndpointPath))
+            }.distinct()
+
+            var consecutiveNetworkFailures = 0
+            for (endpoint in candidates) {
+                // Only try alternate scheme on SSL/connect failure (skip redundant tries on 404/JSON)
+                val attempts = listOf(
+                    Triple(true, true, "type=stb&action=handshake&token=$snParam$devParam"),
+                    Triple(false, true, "type=stb&action=handshake&token=&prehash=0$snParam$devParam"),
+                    Triple(true, false, "type=stb&action=handshake&token=$snParam$devParam"),
+                )
+                var moveToNextEndpoint = false
+                for ((useJsFlag, encodeMac, query) in attempts) {
+                    if (moveToNextEndpoint) break
+                    try {
+                        val body = executeRaw(
+                            endpoint = endpoint,
+                            portal = portal,
+                            query = query,
+                            userAgent = userAgent,
+                            includeJsFlag = useJsFlag,
+                            encodeMacCookie = encodeMac,
+                        )
+                        val json = parseJsonSafely(body)
+                        val js = json.optJSONObject("js")
+                        val token = js?.optString("token").orEmpty()
+                        if (token.isNotBlank()) {
+                            tokenCache[portal.id] = token
+                            endpointCache[portal.id] = endpoint
+                            return endpoint to token
+                        }
+                        lastError = IllegalStateException("Empty handshake token (check MAC address or portal URL)")
+                    } catch (e: UnknownHostException) {
+                        // Every candidate path shares this hostname — fail immediately!
+                        endpointCache.remove(portal.id)
+                        throw e
+                    } catch (e: SSLException) {
+                        lastError = e
+                        consecutiveNetworkFailures = 99
+                        moveToNextEndpoint = true
+                    } catch (e: ConnectException) {
+                        lastError = e
+                        consecutiveNetworkFailures++
+                        moveToNextEndpoint = true
+                    } catch (e: SocketTimeoutException) {
+                        lastError = e
+                        consecutiveNetworkFailures++
+                        moveToNextEndpoint = true
+                    } catch (e: Throwable) {
+                        lastError = e
+                        // If 404, no need to retry other flags on the exact same path
+                        if (e.message?.startsWith("HTTP 404") == true) {
+                            moveToNextEndpoint = true
+                        }
                     }
-                } catch (e: Throwable) {
-                    lastError = e
+                }
+                if (consecutiveNetworkFailures >= 2) {
+                    // Break inner endpoint loop to try alternate http/https scheme if available
+                    break
                 }
             }
+            // Only try the alternate scheme if the first scheme failed at transport/TLS level
+            if (urlIdx == 0 && lastError !is SSLException && lastError !is ConnectException && lastError !is SocketTimeoutException) {
+                break
+            }
         }
-        throw IllegalStateException(
-            lastError?.message ?: "Could not connect to Stalker portal endpoint"
-        )
+        endpointCache.remove(portal.id)
+        throw (lastError ?: IllegalStateException("Could not connect to Stalker portal endpoint"))
     }
 
     suspend fun syncCatalog(

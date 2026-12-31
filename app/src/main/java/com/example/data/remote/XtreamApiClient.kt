@@ -12,11 +12,16 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.ConnectException
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import javax.net.ssl.SSLException
 
 data class XtreamAccountInfo(
     val status: String,
@@ -30,6 +35,7 @@ data class XtreamSyncResult(
     val accountInfo: XtreamAccountInfo,
     val categories: List<CategoryEntity>,
     val streams: List<StreamItemEntity>,
+    val resolvedServerUrl: String = "",
 )
 
 data class EpisodeItem(
@@ -73,18 +79,72 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         return "${creds.serverUrl}/player_api.php?username=$u&password=$p$actionParam$extra"
     }
 
-    private suspend fun getBody(url: String, userAgent: String): String = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent.ifBlank { "IPTVSmartersPro" })
-            .header("Accept", "*/*")
-            .build()
-        okHttpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code}")
+    private fun buildUserAgents(preferredUa: String): List<String> {
+        val defaults = listOf(
+            "IPTVSmartersPro",
+            "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        )
+        return buildList {
+            // Many Xtream panels block MAG STB User-Agent on player_api.php, so try IPTV Smarters first
+            if (preferredUa.isNotBlank() && !preferredUa.contains("MAG200", ignoreCase = true)) {
+                add(preferredUa)
             }
-            resp.body?.string().orEmpty().removePrefix("\uFEFF").trim()
+            addAll(defaults)
+            if (preferredUa.isNotBlank()) add(preferredUa)
+        }.distinct()
+    }
+
+    private suspend fun getBody(url: String, userAgent: String): String = withContext(Dispatchers.IO) {
+        val uaCandidates = buildUserAgents(userAgent)
+        var lastError: Throwable? = null
+        for (ua in uaCandidates) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", ua)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .build()
+                val text = okHttpClient.newCall(req).execute().use { resp ->
+                    val bodyText = resp.body?.string().orEmpty().removePrefix("\uFEFF").trim()
+                    if (!resp.isSuccessful) {
+                        throw IOException("HTTP ${resp.code}")
+                    }
+                    bodyText
+                }
+                if (text.isNotEmpty() && !looksLikeHtml(text)) {
+                    return@withContext text
+                }
+                lastError = IllegalStateException(
+                    if (text.contains("cloudflare", true) || text.contains("cf-ray", true)) {
+                        "Server blocked by Cloudflare protection"
+                    } else if (text.isEmpty()) {
+                        "Empty response from server"
+                    } else {
+                        "Server returned HTML instead of API JSON"
+                    }
+                )
+            } catch (e: UnknownHostException) {
+                throw e
+            } catch (e: SSLException) {
+                throw e
+            } catch (e: ConnectException) {
+                throw e
+            } catch (e: Throwable) {
+                lastError = e
+                val msg = e.message.orEmpty()
+                if (!msg.startsWith("HTTP 401") && !msg.startsWith("HTTP 403") &&
+                    !msg.startsWith("HTTP 406") && !msg.startsWith("HTTP 429")
+                ) {
+                    throw e
+                }
+            }
         }
+        throw (lastError ?: IllegalStateException("Connection error"))
+    }
+
+    private fun looksLikeHtml(text: String): Boolean {
+        val head = text.take(120).lowercase(Locale.US)
+        return head.startsWith("<!doctype html") || head.startsWith("<html")
     }
 
     suspend fun syncCatalog(
@@ -94,10 +154,50 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         favoriteMovieIds: Set<String> = emptySet(),
         favoriteSeriesIds: Set<String> = emptySet(),
     ): XtreamSyncResult {
-        val creds = resolveCredentials(portal)
-        val authJson = JSONObject(getBody(apiUrl(creds), userAgent))
-        val userInfo = authJson.optJSONObject("user_info")
-            ?: throw IllegalStateException("Invalid Xtream Codes response")
+        val initialCreds = resolveCredentials(portal)
+        val serverCandidates = buildList {
+            add(initialCreds.serverUrl)
+            PortalUrlHelper.toggleHttpScheme(initialCreds.serverUrl)?.let { add(it) }
+        }.filter { it.isNotBlank() }.distinct()
+
+        var activeCreds = initialCreds
+        var authJson: JSONObject? = null
+        var lastError: Throwable? = null
+
+        for (candidateBase in serverCandidates) {
+            val testCreds = initialCreds.copy(serverUrl = candidateBase)
+            try {
+                val rawBody = getBody(apiUrl(testCreds), userAgent)
+                val parsedJson = JSONObject(rawBody)
+                activeCreds = testCreds
+                authJson = parsedJson
+                break
+            } catch (e: UnknownHostException) {
+                throw e
+            } catch (e: SSLException) {
+                lastError = e
+            } catch (e: ConnectException) {
+                lastError = e
+            } catch (e: Throwable) {
+                lastError = e
+                // If player_api.php failed with 404 or non-JSON, try get.php M3U fallback
+                val fallback = trySyncViaGetPhp(
+                    creds = testCreds,
+                    portalId = portal.id,
+                    userAgent = userAgent,
+                    favoriteLiveIds = favoriteLiveIds,
+                    favoriteMovieIds = favoriteMovieIds,
+                    favoriteSeriesIds = favoriteSeriesIds,
+                )
+                if (fallback != null) return fallback
+                break
+            }
+        }
+
+        val resolvedAuthJson = authJson ?: throw (lastError ?: IllegalStateException("Invalid Xtream Codes response"))
+        val creds = activeCreds
+        val userInfo = resolvedAuthJson.optJSONObject("user_info")
+            ?: throw IllegalStateException("Invalid Xtream Codes response (missing user_info)")
 
         val authStr = userInfo.optString("auth", "0")
         val status = userInfo.optString("status", "Active")
@@ -285,7 +385,52 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             accountInfo = accountInfo,
             categories = categories,
             streams = streams,
+            resolvedServerUrl = creds.serverUrl,
         )
+    }
+
+    private suspend fun trySyncViaGetPhp(
+        creds: ParsedXtreamLink,
+        portalId: Long,
+        userAgent: String,
+        favoriteLiveIds: Set<String>,
+        favoriteMovieIds: Set<String>,
+        favoriteSeriesIds: Set<String>,
+    ): XtreamSyncResult? = withContext(Dispatchers.IO) {
+        val u = URLEncoder.encode(creds.username, "UTF-8")
+        val p = URLEncoder.encode(creds.password, "UTF-8")
+        val url = "${creds.serverUrl}/get.php?username=$u&password=$p&type=m3u_plus&output=ts"
+        runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", buildUserAgents(userAgent).first())
+                .header("Accept", "*/*")
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val bytes = resp.body?.bytes() ?: return@use null
+                if (bytes.isEmpty()) return@use null
+                val parsed = M3uParser.parse(
+                    portalId = portalId,
+                    inputStream = ByteArrayInputStream(bytes),
+                    favoriteLiveIds = favoriteLiveIds,
+                    favoriteMovieIds = favoriteMovieIds,
+                    favoriteSeriesIds = favoriteSeriesIds,
+                )
+                if (parsed.streams.isEmpty()) return@use null
+                XtreamSyncResult(
+                    accountInfo = XtreamAccountInfo(
+                        status = "Active",
+                        expiryDate = "",
+                        maxConnections = "",
+                        activeConnections = "",
+                    ),
+                    categories = parsed.categories,
+                    streams = parsed.streams,
+                    resolvedServerUrl = creds.serverUrl,
+                )
+            }
+        }.getOrNull()
     }
 
     suspend fun fetchMovieInfo(portal: PortalEntity, vodId: String, userAgent: String): VodDetailInfo {

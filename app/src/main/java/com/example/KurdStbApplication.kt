@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import com.example.data.local.KurdStbDatabase
 import com.example.data.local.PreferencesRepository
+import com.example.data.remote.SmartDns
 import com.example.data.remote.StalkerPortalClient
 import com.example.data.remote.XtreamApiClient
 import com.example.data.repository.IptvRepository
@@ -13,11 +14,13 @@ class AppContainer(application: Application) {
 
     val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .dns(SmartDns())
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
             .build()
     }
 

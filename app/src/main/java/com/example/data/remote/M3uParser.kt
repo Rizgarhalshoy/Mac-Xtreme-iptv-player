@@ -41,7 +41,7 @@ object M3uParser {
 
         BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 16 * 1024).useLines { lines ->
             lines.forEach { rawLine ->
-                val line = rawLine.trim()
+                val line = rawLine.removePrefix("\uFEFF").trim()
                 if (line.isEmpty()) return@forEach
 
                 when {

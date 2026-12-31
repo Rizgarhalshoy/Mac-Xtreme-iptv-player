@@ -44,6 +44,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -92,6 +93,7 @@ fun PortalsSettingsScreen(
     preferences: AppPreferences,
     portals: List<PortalEntity>,
     activePortal: PortalEntity?,
+    isSyncing: Boolean = false,
     onBack: () -> Unit,
     onSelectLanguage: (AppLanguage) -> Unit,
     onAddPortal: (PortalType) -> Unit,
@@ -145,6 +147,14 @@ fun PortalsSettingsScreen(
                 text = strings.settings,
                 style = MaterialTheme.typography.headlineMedium,
                 color = TextPrimary,
+            )
+        }
+
+        if (isSyncing) {
+            LinearProgressIndicator(
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = ObsidianSurface,
+                modifier = Modifier.fillMaxWidth(),
             )
         }
 
