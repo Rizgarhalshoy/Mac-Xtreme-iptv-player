@@ -72,6 +72,8 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.AppPreferences
 import com.example.data.local.AspectRatioMode
 import com.example.data.local.BufferProfile
+import com.example.data.local.DecoderMode
+import com.example.data.local.PlayerEngineMode
 import com.example.data.local.PortalEntity
 import com.example.data.local.PortalType
 import com.example.localization.AppLanguage
@@ -108,6 +110,9 @@ fun PortalsSettingsScreen(
     onDeletePortal: (PortalEntity) -> Unit,
     onSelectAccentTheme: (AccentTheme) -> Unit,
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
+    onSelectPlayerEngine: (PlayerEngineMode) -> Unit = {},
+    onSelectDecoderMode: (DecoderMode) -> Unit = {},
+    onToggleTextureView: (Boolean) -> Unit = {},
     onSelectBufferProfile: (BufferProfile) -> Unit,
     onToggleExternalPlayer: (Boolean) -> Unit,
     onToggleAutoPlayLast: (Boolean) -> Unit,
@@ -425,9 +430,82 @@ fun PortalsSettingsScreen(
             // Playback Section
             item {
                 SettingsSectionCard(title = strings.playbackSection) {
+                    Text(
+                        text = if (isKurdish) "موتۆڕی پلەیەر" else "Video Player Engine",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val engines = listOf(
+                            PlayerEngineMode.AUTO to if (isKurdish) "خۆکار (دوانە)" else "Auto (Dual)",
+                            PlayerEngineMode.VLC to if (isKurdish) "VLC بەهێز" else "LibVLC Universal",
+                            PlayerEngineMode.EXO to "ExoPlayer Pro",
+                        )
+                        engines.forEach { (mode, label) ->
+                            FilterChip(
+                                selected = preferences.playerEngineMode == mode,
+                                onClick = { onSelectPlayerEngine(mode) },
+                                label = { Text(label, maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                    containerColor = ObsidianBg,
+                                    labelColor = TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = if (isKurdish) "دیکۆدەری ڤیدیۆ" else "Video Decoder",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val decoders = listOf(
+                            DecoderMode.HW_PLUS to "HW+ (Auto)",
+                            DecoderMode.HW to "HW",
+                            DecoderMode.SW to if (isKurdish) "SW (نەرمەکاڵا)" else "SW (FFmpeg)",
+                        )
+                        decoders.forEach { (mode, label) ->
+                            FilterChip(
+                                selected = preferences.decoderMode == mode,
+                                onClick = { onSelectDecoderMode(mode) },
+                                label = { Text(label, maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                    containerColor = ObsidianBg,
+                                    labelColor = TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    SettingsToggleRow(
+                        title = if (isKurdish) "TextureView (چارەسەری شاشەی ڕەش)" else "TextureView (Black Screen Fix)",
+                        subtitle = if (isKurdish) "بۆ شاشەی ڕەش لەسەر مۆبایل و تیڤی بە چالاک بیهێڵەرەوە" else "Keep enabled to prevent black screens in Compose overlays",
+                        checked = preferences.useTextureView,
+                        onCheckedChange = onToggleTextureView,
+                    )
+
+                    Spacer(Modifier.height(12.dp))
                     Text(strings.defaultAspectRatio, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                     Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         val ratios = listOf(
                             AspectRatioMode.FIT to strings.aspectFit,
                             AspectRatioMode.FILL to strings.aspectFill,

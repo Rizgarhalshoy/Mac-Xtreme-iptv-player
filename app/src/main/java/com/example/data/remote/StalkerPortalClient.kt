@@ -457,37 +457,71 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         contentType: ContentType,
         userAgent: String,
     ): String {
-        val fallbackUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd)
-        val pair = runCatching {
-            val ep = endpointCache[portal.id]
-            val tok = tokenCache[portal.id]
-            if (!ep.isNullOrBlank() && !tok.isNullOrBlank()) ep to tok else handshake(portal, userAgent)
-        }.getOrElse {
-            if (fallbackUrl.startsWith("http", ignoreCase = true)) return fallbackUrl
-            throw it
-        }
-
+        val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
+        val fallbackUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd, origin)
         val typeParam = when (contentType) {
             ContentType.LIVE -> "itv"
             ContentType.MOVIE -> "vod"
             ContentType.SERIES -> "vod"
         }
         val encodedCmd = URLEncoder.encode(cmd, "UTF-8")
+        val queryVariants = listOf(
+            "type=$typeParam&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0",
+            "type=$typeParam&action=create_link&cmd=$encodedCmd&forced_storage=undefined&disable_ad=0",
+            "type=$typeParam&action=create_link&cmd=$encodedCmd",
+        )
 
-        return runCatching {
-            val body = executeRaw(
-                endpoint = pair.first,
-                portal = portal,
-                query = "type=$typeParam&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0",
-                token = pair.second,
-                userAgent = userAgent,
-            )
-            val js = parseJsonSafely(body).optJSONObject("js")
-            val cleaned = PortalUrlHelper.cleanStalkerCmdUrl(js?.optString("cmd", "").orEmpty())
-            if (cleaned.startsWith("http", ignoreCase = true)) cleaned else fallbackUrl
-        }.getOrElse {
-            if (fallbackUrl.startsWith("http", ignoreCase = true)) fallbackUrl else throw it
+        suspend fun attemptWithPair(endpoint: String, token: String): String? {
+            val epOrigin = PortalUrlHelper.extractOrigin(endpoint) ?: origin
+            for (query in queryVariants) {
+                val url = runCatching {
+                    val body = executeRaw(
+                        endpoint = endpoint,
+                        portal = portal,
+                        query = query,
+                        token = token,
+                        userAgent = userAgent,
+                    )
+                    val js = parseJsonSafely(body).optJSONObject("js")
+                    val rawResult = js?.optString("cmd", "").orEmpty()
+                    val cleaned = PortalUrlHelper.cleanStalkerCmdUrl(rawResult, epOrigin)
+                    if (isPlayableScheme(cleaned)) cleaned else null
+                }.getOrNull()
+                if (!url.isNullOrBlank()) return url
+            }
+            return null
         }
+
+        val cachedEp = endpointCache[portal.id]
+        val cachedTok = tokenCache[portal.id]
+        if (!cachedEp.isNullOrBlank() && !cachedTok.isNullOrBlank()) {
+            attemptWithPair(cachedEp, cachedTok)?.let { return it }
+            // Cached token may be expired — force a fresh handshake!
+            tokenCache.remove(portal.id)
+        }
+
+        val freshPair = runCatching {
+            handshake(portal, userAgent)
+        }.getOrElse { err ->
+            if (isPlayableScheme(fallbackUrl)) return fallbackUrl
+            throw err
+        }
+
+        attemptWithPair(freshPair.first, freshPair.second)?.let { return it }
+
+        if (isPlayableScheme(fallbackUrl)) return fallbackUrl
+        throw IllegalStateException("Portal did not return a playable stream URL for this channel")
+    }
+
+    private fun isPlayableScheme(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("rtmp://") ||
+            lower.startsWith("rtsp://") ||
+            lower.startsWith("mms://") ||
+            lower.startsWith("udp://") ||
+            lower.startsWith("rtp://")
     }
 
     suspend fun fetchShortEpg(

@@ -349,10 +349,31 @@ object PortalUrlHelper {
 
     /**
      * Cleans Stalker cmd prefixes like "ffmpeg ", "ffrt ", "ffrt2 ", "ffrt3 ", "auto ".
+     * Also fixes relative paths ("/ch/123") or "localhost" URLs returned by some Stalker panels.
      */
-    fun cleanStalkerCmdUrl(rawCmd: String): String {
-        return rawCmd.trim()
-            .replace(Regex("""^(ffmpeg|ffrt\d*|auto|cmd)\s+""", RegexOption.IGNORE_CASE), "")
-            .trim()
+    fun cleanStalkerCmdUrl(rawCmd: String, portalOrigin: String? = null): String {
+        var cleaned = rawCmd.trim()
+        // Strip repeated prefixes like "ffmpeg http://..." or "auto ffrt2 http://..."
+        var previous: String
+        do {
+            previous = cleaned
+            cleaned = cleaned
+                .replace(Regex("""^(ffmpeg|ffrt\d*|auto|cmd|sol|ext)\s+""", RegexOption.IGNORE_CASE), "")
+                .trim()
+        } while (cleaned != previous)
+
+        // Resolve localhost URLs returned by older Ministra/Stalker panels
+        val origin = portalOrigin?.trimEnd('/')
+        if (!origin.isNullOrBlank()) {
+            cleaned = when {
+                cleaned.startsWith("http://localhost/", ignoreCase = true) ->
+                    origin + cleaned.removePrefix("http://localhost")
+                cleaned.startsWith("http://127.0.0.1/", ignoreCase = true) ->
+                    origin + cleaned.removePrefix("http://127.0.0.1")
+                cleaned.startsWith("/") -> "$origin$cleaned"
+                else -> cleaned
+            }
+        }
+        return cleaned
     }
 }

@@ -18,6 +18,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.rtsp.RtspMediaSource
+import androidx.media3.exoplayer.smoothstreaming.SsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -27,15 +29,23 @@ import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.extractor.ts.TsExtractor
 import com.example.data.local.BufferProfile
+import com.example.data.local.DecoderMode
 import com.example.data.remote.PortalUrlHelper
 import okhttp3.OkHttpClient
 import java.util.Locale
+
+enum class ActiveEngine(val shortLabel: String) {
+    VLC("VLC"),
+    EXO("EXO"),
+}
 
 enum class StreamFormatHint {
     AUTO,
     HLS,
     MPEG_TS,
     DASH,
+    RTSP,
+    SMOOTH_STREAMING,
     PROGRESSIVE,
 }
 
@@ -45,6 +55,14 @@ data class PlaybackAttempt(
     val userAgent: String,
     val useLegacyHttpStack: Boolean = false,
     val label: String = "",
+)
+
+data class PlayerTrackOption(
+    val id: Int,
+    val label: String,
+    val isSelected: Boolean,
+    val groupIndex: Int = -1,
+    val trackIndex: Int = 0,
 )
 
 @OptIn(UnstableApi::class)
@@ -57,10 +75,34 @@ object StreamPlayerEngine {
         "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
     )
 
+    fun requiresCookieHeader(headers: Map<String, String>): Boolean {
+        return headers.entries.any { it.key.equals("Cookie", ignoreCase = true) && it.value.isNotBlank() }
+    }
+
+    fun isVlcOnlyFormat(url: String): Boolean {
+        val clean = url.lowercase(Locale.US)
+        val pathOnly = clean.substringBefore('?').substringBefore('#')
+        return clean.startsWith("rtmp://") ||
+            clean.startsWith("rtmps://") ||
+            clean.startsWith("mms://") ||
+            clean.startsWith("udp://") ||
+            clean.startsWith("rtp://") ||
+            pathOnly.endsWith(".avi") ||
+            pathOnly.endsWith(".flv") ||
+            pathOnly.endsWith(".wmv") ||
+            pathOnly.endsWith(".divx") ||
+            pathOnly.endsWith(".mpg") ||
+            pathOnly.endsWith(".mpeg")
+    }
+
     fun detectFormatHint(url: String, isLive: Boolean): StreamFormatHint {
         val clean = url.lowercase(Locale.US)
         val pathOnly = clean.substringBefore('?').substringBefore('#')
         return when {
+            clean.startsWith("rtsp://") || clean.startsWith("rtsps://") ->
+                StreamFormatHint.RTSP
+            pathOnly.endsWith(".ism/manifest") || clean.contains("/manifest(") ->
+                StreamFormatHint.SMOOTH_STREAMING
             pathOnly.endsWith(".m3u8") || clean.contains("output=m3u8") || clean.contains("extension=m3u8") ->
                 StreamFormatHint.HLS
             pathOnly.endsWith(".mpd") || clean.contains("format=mpd") ->
@@ -76,15 +118,11 @@ object StreamPlayerEngine {
         }
     }
 
-    /**
-     * Builds an ordered recovery chain so ExoPlayer automatically tries format switches
-     * (.m3u8 <-> .ts), explicit HLS/TS extractors, alternate User-Agents, legacy HTTP stack,
-     * and http <-> https before ever giving up with "Source error".
-     */
     fun buildRecoveryAttempts(
         originalUrl: String,
         baseHeaders: Map<String, String>,
         isLive: Boolean,
+        maxAttempts: Int = 6,
     ): List<PlaybackAttempt> {
         val cleanOriginal = originalUrl.trim()
         val primaryUa = baseHeaders.entries
@@ -112,18 +150,18 @@ object StreamPlayerEngine {
         }
 
         // 3. Explicit HLS / MPEG-TS override on primary URL (fixes extensionless live URLs!)
-        if (isLive) {
-            if (initialHint != StreamFormatHint.HLS) {
-                attempts += PlaybackAttempt(cleanOriginal, StreamFormatHint.HLS, primaryUa, false, "HLS Mode")
-            }
+        if (isLive && initialHint != StreamFormatHint.RTSP && initialHint != StreamFormatHint.SMOOTH_STREAMING) {
             if (initialHint != StreamFormatHint.MPEG_TS) {
                 attempts += PlaybackAttempt(cleanOriginal, StreamFormatHint.MPEG_TS, primaryUa, false, "MPEG-TS Mode")
             }
+            if (initialHint != StreamFormatHint.HLS) {
+                attempts += PlaybackAttempt(cleanOriginal, StreamFormatHint.HLS, primaryUa, false, "HLS Mode")
+            }
         }
 
-        // 4. Alternate User-Agents (fixes HTTP 403 / User-Agent blocks causing Source error)
+        // 4. Alternate User-Agents (fixes HTTP 403 / User-Agent blocks)
         val uaToTry = alternateUserAgents.filterNot { it.equals(primaryUa, ignoreCase = true) }
-        uaToTry.take(3).forEach { ua ->
+        uaToTry.take(2).forEach { ua ->
             val shortName = when {
                 ua.startsWith("VLC", true) -> "VLC Agent"
                 ua.startsWith("Lavf", true) -> "FFmpeg Agent"
@@ -134,7 +172,9 @@ object StreamPlayerEngine {
         }
 
         // 5. Legacy HttpURLConnection stack (fixes non-standard HTTP/1.0 IPTV servers)
-        attempts += PlaybackAttempt(cleanOriginal, initialHint, primaryUa, true, "Compat HTTP")
+        if (!cleanOriginal.startsWith("rtsp", ignoreCase = true)) {
+            attempts += PlaybackAttempt(cleanOriginal, initialHint, primaryUa, true, "Compat HTTP")
+        }
 
         // 6. Alternate http <-> https scheme (no TLS bypass)
         PortalUrlHelper.toggleHttpScheme(cleanOriginal)?.let { toggled ->
@@ -142,7 +182,7 @@ object StreamPlayerEngine {
             attempts += PlaybackAttempt(toggled, detectFormatHint(toggled, isLive), primaryUa, false, schemeLabel)
         }
 
-        return attempts.toList()
+        return attempts.toList().take(maxAttempts)
     }
 
     fun sanitizeHeaders(baseHeaders: Map<String, String>, userAgent: String): Map<String, String> {
@@ -168,6 +208,7 @@ object StreamPlayerEngine {
         context: Context,
         okHttpClient: OkHttpClient,
         bufferProfile: BufferProfile,
+        decoderMode: DecoderMode,
         attempt: PlaybackAttempt,
         baseHeaders: Map<String, String>,
         initialPositionMs: Long,
@@ -183,9 +224,13 @@ object StreamPlayerEngine {
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        // Hardware + software decoder fallback for 4K / HEVC / H.265 / AV1 / AC3 / E-AC3
+        val extensionMode = when (decoderMode) {
+            DecoderMode.SW -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+            DecoderMode.HW_PLUS -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+            DecoderMode.HW -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+        }
         val renderersFactory = DefaultRenderersFactory(context)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setExtensionRendererMode(extensionMode)
             .setEnableDecoderFallback(true)
             .setEnableAudioFloatOutput(false)
             .setEnableAudioTrackPlaybackParams(false)
@@ -226,9 +271,9 @@ object StreamPlayerEngine {
                     DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
                     DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
             )
-            .setTsExtractorTimestampSearchBytes(TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES * 5)
+            .setTsExtractorTimestampSearchBytes(TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES * 6)
 
-        val errorPolicy = DefaultLoadErrorHandlingPolicy(6)
+        val errorPolicy = DefaultLoadErrorHandlingPolicy(4)
 
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(Uri.parse(attempt.url))
@@ -236,7 +281,10 @@ object StreamPlayerEngine {
             StreamFormatHint.HLS -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             StreamFormatHint.DASH -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
             StreamFormatHint.MPEG_TS -> mediaItemBuilder.setMimeType(MimeTypes.VIDEO_MP2T)
-            StreamFormatHint.AUTO, StreamFormatHint.PROGRESSIVE -> Unit
+            StreamFormatHint.SMOOTH_STREAMING -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_SS)
+            StreamFormatHint.RTSP,
+            StreamFormatHint.AUTO,
+            StreamFormatHint.PROGRESSIVE -> Unit
         }
         val mediaItem = mediaItemBuilder.build()
 
@@ -247,6 +295,15 @@ object StreamPlayerEngine {
                 .createMediaSource(mediaItem)
 
             StreamFormatHint.DASH -> DashMediaSource.Factory(dataSourceFactory)
+                .setLoadErrorHandlingPolicy(errorPolicy)
+                .createMediaSource(mediaItem)
+
+            StreamFormatHint.RTSP -> RtspMediaSource.Factory()
+                .setForceUseRtpTcp(true)
+                .setTimeoutMs(12_000L)
+                .createMediaSource(mediaItem)
+
+            StreamFormatHint.SMOOTH_STREAMING -> SsMediaSource.Factory(dataSourceFactory)
                 .setLoadErrorHandlingPolicy(errorPolicy)
                 .createMediaSource(mediaItem)
 
@@ -262,7 +319,7 @@ object StreamPlayerEngine {
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
-            .setContentType(if (isLive) C.AUDIO_CONTENT_TYPE_MOVIE else C.AUDIO_CONTENT_TYPE_MOVIE)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
         return ExoPlayer.Builder(context, renderersFactory)
@@ -302,13 +359,13 @@ object StreamPlayerEngine {
                 "HTTP stream blocked by system policy"
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
-                "Unsupported stream format — try VLC or TS/HLS mode"
+                "Unsupported stream format — switched engines"
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODING_FAILED ->
-                "Video/Audio codec not supported on this device — try VLC"
+                "Codec not supported by hardware — try SW decoder or VLC Engine"
             else -> {
                 val rootMsg = cause?.message?.takeIf { it.isNotBlank() }
-                if (rootMsg != null) "${error.errorCodeName}: $rootMsg" else "${error.errorCodeName}"
+                if (rootMsg != null) "${error.errorCodeName}: $rootMsg" else error.errorCodeName
             }
         }
     }

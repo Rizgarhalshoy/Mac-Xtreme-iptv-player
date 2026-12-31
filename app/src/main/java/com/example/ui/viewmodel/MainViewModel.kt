@@ -11,7 +11,9 @@ import com.example.data.local.AspectRatioMode
 import com.example.data.local.BufferProfile
 import com.example.data.local.CategoryEntity
 import com.example.data.local.ContentType
+import com.example.data.local.DecoderMode
 import com.example.data.local.EpgProgramEntity
+import com.example.data.local.PlayerEngineMode
 import com.example.data.local.PortalEntity
 import com.example.data.local.PortalType
 import com.example.data.local.PreferencesRepository
@@ -336,6 +338,18 @@ class MainViewModel(
 
     fun setAspectRatio(mode: AspectRatioMode) {
         viewModelScope.launch { prefsRepo.setAspectRatio(mode) }
+    }
+
+    fun setPlayerEngineMode(mode: PlayerEngineMode) {
+        viewModelScope.launch { prefsRepo.setPlayerEngineMode(mode) }
+    }
+
+    fun setDecoderMode(mode: DecoderMode) {
+        viewModelScope.launch { prefsRepo.setDecoderMode(mode) }
+    }
+
+    fun setUseTextureView(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setUseTextureView(enabled) }
     }
 
     fun setPreferExternalPlayer(enabled: Boolean) {
@@ -854,7 +868,7 @@ class MainViewModel(
             cmd = entry.cmd,
             initialPositionMs = if (entry.contentType == ContentType.LIVE) 0L else entry.positionMs,
             isLive = entry.contentType == ContentType.LIVE,
-            headers = mapOf("User-Agent" to preferences.value.userAgent),
+            headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
         )
         if (portal != null && portal.type == PortalType.STALKER && entry.cmd.isNotBlank()) {
             viewModelScope.launch {

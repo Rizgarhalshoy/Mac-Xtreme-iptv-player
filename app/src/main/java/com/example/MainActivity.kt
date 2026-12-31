@@ -409,6 +409,9 @@ fun KurdStbApp(
                         onDeletePortal = viewModel::deletePortal,
                         onSelectAccentTheme = viewModel::setAccentTheme,
                         onSelectAspectRatio = viewModel::setAspectRatio,
+                        onSelectPlayerEngine = viewModel::setPlayerEngineMode,
+                        onSelectDecoderMode = viewModel::setDecoderMode,
+                        onToggleTextureView = viewModel::setUseTextureView,
                         onSelectBufferProfile = viewModel::setBufferProfile,
                         onToggleExternalPlayer = viewModel::setPreferExternalPlayer,
                         onToggleAutoPlayLast = viewModel::setAutoPlayLastChannel,
@@ -442,6 +445,9 @@ fun KurdStbApp(
                             okHttpClient = okHttpClient,
                             bufferProfile = preferences.bufferProfile,
                             defaultAspectRatio = preferences.aspectRatioMode,
+                            defaultEngineMode = preferences.playerEngineMode,
+                            defaultDecoderMode = preferences.decoderMode,
+                            defaultUseTextureView = preferences.useTextureView,
                             liveChannels = liveStreams,
                             epgPrograms = epgPrograms,
                             isFavorite = favState,
@@ -454,6 +460,9 @@ fun KurdStbApp(
                             onRefreshStreamLink = if (activePortal?.type == com.example.data.local.PortalType.STALKER && overlay.request.cmd.isNotBlank()) {
                                 { viewModel.refreshActivePlayerLink(overlay.request) }
                             } else null,
+                            onEngineModeChanged = viewModel::setPlayerEngineMode,
+                            onDecoderModeChanged = viewModel::setDecoderMode,
+                            onUseTextureViewChanged = viewModel::setUseTextureView,
                         )
                     }
                 }
