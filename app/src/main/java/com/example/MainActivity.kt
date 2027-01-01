@@ -493,7 +493,7 @@ fun KurdStbApp(
                             onSelectChannel = { ch -> viewModel.playStreamItem(context, ch) },
                             onOpenExternalPlayer = { url, title -> viewModel.launchExternalPlayer(context, url, title) },
                             onRefreshStreamLink = if (activePortal?.type == com.example.data.local.PortalType.STALKER && overlay.request.cmd.isNotBlank()) {
-                                { viewModel.refreshActivePlayerLink(overlay.request) }
+                                { onResult -> viewModel.refreshActivePlayerLink(overlay.request, onResult) }
                             } else null,
                             onEngineModeChanged = viewModel::setPlayerEngineMode,
                             onDecoderModeChanged = viewModel::setDecoderMode,

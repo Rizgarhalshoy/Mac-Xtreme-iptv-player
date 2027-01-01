@@ -587,6 +587,9 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val encodedCmd = URLEncoder.encode(cmd.trim(), "UTF-8")
         val queryVariants = buildList {
             add("type=$typeParam&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0")
+            if (contentType == ContentType.SERIES) {
+                add("type=series&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0")
+            }
             add("type=$typeParam&action=create_link&cmd=$encodedCmd&forced_storage=undefined&disable_ad=0")
             add("type=$typeParam&action=create_link&cmd=$encodedCmd")
             val cleanedOnly = PortalUrlHelper.cleanStalkerCmdUrl(cmd, origin)
@@ -601,6 +604,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             val epOrigin = PortalUrlHelper.extractOrigin(endpoint) ?: origin
             for (useJsFlag in listOf(true, false)) {
                 for (query in queryVariants) {
+                    var hitRateLimit = false
                     val url = runCatching {
                         val body = executeRaw(
                             endpoint = endpoint,
@@ -622,8 +626,13 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                         }
                         val cleaned = PortalUrlHelper.cleanStalkerCmdUrl(rawResult, epOrigin)
                         if (isPlayableScheme(cleaned)) cleaned else null
+                    }.onFailure { err ->
+                        if (err.message?.startsWith("HTTP 429") == true) {
+                            hitRateLimit = true
+                        }
                     }.getOrNull()
                     if (!url.isNullOrBlank()) return url
+                    if (hitRateLimit) return null
                 }
             }
             return null
@@ -661,6 +670,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         return lower.startsWith("http://") ||
             lower.startsWith("https://") ||
             lower.startsWith("rtmp://") ||
+            lower.startsWith("rtmps://") ||
             lower.startsWith("rtsp://") ||
             lower.startsWith("mms://") ||
             lower.startsWith("udp://") ||

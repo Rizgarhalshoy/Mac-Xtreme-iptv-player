@@ -254,6 +254,7 @@ fun MpvPlayerSurface(
         var lastW = 0
         var lastH = 0
         var notifiedFrame = false
+        var isDisposed = false
 
         fun readTracks() {
             val count = runCatching { mpv.getPropertyInt("track-list/count") }.getOrNull() ?: 0
@@ -291,9 +292,14 @@ fun MpvPlayerSurface(
         val observer = object : MPVLib.EventObserver {
             override fun event(eventId: Int) {
                 mainHandler.post {
+                    if (isDisposed) return@post
                     when (eventId) {
                         MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
                             notifiedFrame = false
+                            lastW = 0
+                            lastH = 0
+                            lastPosMs = 0L
+                            lastDurMs = 0L
                             latestBuffering(true)
                         }
                         MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
@@ -330,6 +336,7 @@ fun MpvPlayerSurface(
 
             override fun eventEndFile(reason: Int, error: Int) {
                 mainHandler.post {
+                    if (isDisposed) return@post
                     if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR || error < 0) {
                         val detail = lastMpvLogError.value
                             ?: "mpv could not open or decode this stream (code $error)"
@@ -340,6 +347,7 @@ fun MpvPlayerSurface(
 
             override fun eventProperty(property: String, value: Boolean) {
                 mainHandler.post {
+                    if (isDisposed) return@post
                     when (property) {
                         "pause" -> latestIsPlaying(!value)
                         "paused-for-cache" -> latestBuffering(value)
@@ -349,6 +357,7 @@ fun MpvPlayerSurface(
 
             override fun eventProperty(property: String, value: Long) {
                 mainHandler.post {
+                    if (isDisposed) return@post
                     when (property) {
                         "video-params/w" -> {
                             lastW = value.toInt()
@@ -376,6 +385,7 @@ fun MpvPlayerSurface(
 
             override fun eventProperty(property: String, value: Double) {
                 mainHandler.post {
+                    if (isDisposed) return@post
                     when (property) {
                         "time-pos" -> {
                             lastPosMs = (value * 1000.0).toLong().coerceAtLeast(0L)
@@ -403,6 +413,8 @@ fun MpvPlayerSurface(
         mpv.addObserver(observer)
 
         onDispose {
+            isDisposed = true
+            mainHandler.removeCallbacksAndMessages(null)
             runCatching { mpv.removeObserver(observer) }
             runCatching { mpv.removeLogObserver(logObserver) }
             runCatching { mpv.detachSurface() }

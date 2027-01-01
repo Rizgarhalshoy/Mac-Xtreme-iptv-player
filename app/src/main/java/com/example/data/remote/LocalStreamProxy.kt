@@ -297,24 +297,30 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             val parsedUrl = finalUrl.toHttpUrlOrNull()
             val host = parsedUrl?.host.orEmpty()
             val path = parsedUrl?.encodedPath.orEmpty().take(40)
-            val detail = if (code in 520..526) {
-                buildString {
+            val detail = when (code) {
+                429 -> buildString {
+                    append("HTTP 429")
+                    if (host.isNotBlank()) append(" ($host$path)")
+                    append(" — Server rate-limited requests (wait a few seconds and retry)")
+                }
+                in 520..526 -> buildString {
                     append("Cloudflare HTTP $code")
                     if (host.isNotBlank()) append(" ($host$path)")
                     append(" — Origin server rejected request (channel offline, blocked IP/VPN, or MAC/session rejected)")
                 }
-            } else {
-                val snippet = runCatching {
-                    inputStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-                        .replace(Regex("<[^>]+>"), " ")
-                        .replace(Regex("\\s+"), " ")
-                        .trim()
-                        .take(120)
-                }.getOrDefault("")
-                buildString {
-                    append("HTTP $code")
-                    if (host.isNotBlank()) append(" ($host)")
-                    if (snippet.isNotBlank() && !snippet.equals("null", true)) append(": $snippet")
+                else -> {
+                    val snippet = runCatching {
+                        inputStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+                            .replace(Regex("<[^>]+>"), " ")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                            .take(120)
+                    }.getOrDefault("")
+                    buildString {
+                        append("HTTP $code")
+                        if (host.isNotBlank()) append(" ($host)")
+                        if (snippet.isNotBlank() && !snippet.equals("null", true)) append(": $snippet")
+                    }
                 }
             }
             lastErrorRef.set(detail)
@@ -323,9 +329,11 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         }
 
         if (method == "HEAD") {
+            val resolvedHeadType = resolveContentType(contentType, finalUrl)
             val headOut = buildString {
                 append("HTTP/1.1 $code OK\r\n")
-                append("Content-Type: ${contentType.ifBlank { "video/mp2t" }}\r\n")
+                append("Content-Type: $resolvedHeadType\r\n")
+                if (contentLength > 0L) append("Content-Length: $contentLength\r\n")
                 acceptRanges?.let { append("Accept-Ranges: $it\r\n") }
                 append("Connection: close\r\n\r\n")
             }
@@ -368,6 +376,13 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
 
         if (isM3u8) {
             val playlistText = buffered.readBytes().toString(Charsets.UTF_8)
+            if (playlistText.isBlank()) {
+                val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
+                val msg = "Empty HLS playlist from $host"
+                lastErrorRef.set(msg)
+                writeSimpleError(out, 502, "Bad Gateway", msg)
+                return
+            }
             val rewritten = rewriteHlsPlaylist(playlistText, finalUrl, targetHeaders)
             val payload = rewritten.toByteArray(Charsets.UTF_8)
             val headerStr = buildString {
@@ -383,29 +398,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             return
         }
 
-        val resolvedContentType = when {
-            contentType.isBlank() || contentType.equals("application/octet-stream", true) -> {
-                val p = finalUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
-                when {
-                    p.endsWith(".mp4") || p.endsWith(".m4v") -> "video/mp4"
-                    p.endsWith(".mkv") -> "video/x-matroska"
-                    p.endsWith(".webm") -> "video/webm"
-                    p.endsWith(".flv") -> "video/x-flv"
-                    p.endsWith(".avi") -> "video/x-msvideo"
-                    p.endsWith(".mov") -> "video/quicktime"
-                    p.endsWith(".wmv") || p.endsWith(".asf") -> "video/x-ms-wmv"
-                    p.endsWith(".mpg") || p.endsWith(".mpeg") || p.endsWith(".vob") -> "video/mpeg"
-                    p.endsWith(".3gp") -> "video/3gpp"
-                    p.endsWith(".mpd") -> "application/dash+xml"
-                    p.endsWith(".aac") -> "audio/aac"
-                    p.endsWith(".mp3") -> "audio/mpeg"
-                    p.endsWith(".flac") -> "audio/flac"
-                    p.endsWith(".ogg") -> "audio/ogg"
-                    else -> "video/mp2t"
-                }
-            }
-            else -> contentType
-        }
+        val resolvedContentType = resolveContentType(contentType, finalUrl)
         val headerStr = buildString {
             append("HTTP/1.1 $code $message\r\n")
             append("Content-Type: $resolvedContentType\r\n")
@@ -498,8 +491,25 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             "Accept" to "*/*",
         )
 
+        val hasCookie = cleanedBase.keys.any { it.equals("Cookie", true) }
+        val magStbProfile = if (hasCookie && !origUa.contains("MAG200", ignoreCase = true)) {
+            linkedMapOf<String, String>(
+                "User-Agent" to "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3",
+                "X-User-Agent" to "Model: MAG254; Link: WiFi",
+                "Accept" to "*/*",
+            ).apply {
+                cleanedBase.entries.firstOrNull { it.key.equals("Cookie", true) }?.let { put("Cookie", it.value) }
+                cleanedBase.entries.firstOrNull { it.key.equals("Referer", true) }?.let { put("Referer", it.value) }
+            }
+        } else {
+            null
+        }
+
         return buildList {
             add(RequestProfile("full", cleanedBase, sendRange = isLikelyVod, useConnectionClose = false, useSessionCookies = true))
+            if (magStbProfile != null) {
+                add(RequestProfile("mag_stb", magStbProfile, sendRange = isLikelyVod, useConnectionClose = false, useSessionCookies = true))
+            }
             add(RequestProfile("no_auth_xua", noAuthOrXua, sendRange = isLikelyVod, useConnectionClose = false, useSessionCookies = true))
             if (unencodedCookie != null) {
                 add(RequestProfile("cookie_raw_mac", unencodedCookie, sendRange = false, useConnectionClose = false, useSessionCookies = false))
@@ -514,24 +524,29 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         }
     }
 
-    private fun stripPlayTokenParam(url: String): String? {
-        if (!url.contains("play_token=", ignoreCase = true)) return null
-        val stripped = url
-            .replace(Regex("""([?&])play_token=[^&]*&""", RegexOption.IGNORE_CASE), "$1")
-            .replace(Regex("""[?&]play_token=[^&]*$""", RegexOption.IGNORE_CASE), "")
-        return stripped.takeIf { it != url && it.isNotBlank() }
-    }
-
-    private fun toggleMacQueryEncoding(url: String): String? {
-        val lower = url.lowercase(Locale.US)
-        if (!lower.contains("mac=")) return null
-        val toggled = when {
-            lower.contains("mac=") && url.contains("%3A", ignoreCase = true) ->
-                url.replace(Regex("""%3A""", RegexOption.IGNORE_CASE), ":")
-            else -> Regex("""(mac=)([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})""")
-                .replace(url) { m -> m.groupValues[1] + m.groupValues[2].replace(":", "%3A") }
+    private fun resolveContentType(contentType: String, finalUrl: String): String {
+        if (contentType.isNotBlank() && !contentType.equals("application/octet-stream", true)) {
+            return contentType
         }
-        return toggled.takeIf { it != url }
+        val p = finalUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return when {
+            p.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
+            p.endsWith(".mp4") || p.endsWith(".m4v") -> "video/mp4"
+            p.endsWith(".mkv") -> "video/x-matroska"
+            p.endsWith(".webm") -> "video/webm"
+            p.endsWith(".flv") -> "video/x-flv"
+            p.endsWith(".avi") -> "video/x-msvideo"
+            p.endsWith(".mov") -> "video/quicktime"
+            p.endsWith(".wmv") || p.endsWith(".asf") -> "video/x-ms-wmv"
+            p.endsWith(".mpg") || p.endsWith(".mpeg") || p.endsWith(".vob") -> "video/mpeg"
+            p.endsWith(".3gp") -> "video/3gpp"
+            p.endsWith(".mpd") -> "application/dash+xml"
+            p.endsWith(".aac") -> "audio/aac"
+            p.endsWith(".mp3") -> "audio/mpeg"
+            p.endsWith(".flac") -> "audio/flac"
+            p.endsWith(".ogg") || p.endsWith(".ogv") -> "audio/ogg"
+            else -> "video/mp2t"
+        }
     }
 
     private fun openUpstreamWithFallback(
@@ -541,45 +556,46 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         method: String,
         isLikelyVod: Boolean,
     ): UpstreamResult {
-        val lowerStart = startUrl.lowercase(Locale.US)
-        val isPlayPhp = lowerStart.contains("/play/live.php") ||
-            lowerStart.contains("/play/movie.php") ||
-            lowerStart.contains("/play/series.php") ||
-            lowerStart.contains("play_token=")
-
         val baseProfiles = buildRequestProfiles(baseHeaders, isLikelyVod)
-        val fullProfiles = if (isPlayPhp) {
-            // Protect single-use play_token: hit /play/live.php with clean VLC/FFmpeg headers FIRST (no forced identity encoding)
-            val vlcFirst = baseProfiles.firstOrNull { it.label == "vlc_keepalive" }
-                ?.copy(sendIdentityEncoding = false, useSessionCookies = false)
-            val lavfSecond = baseProfiles.firstOrNull { it.label == "ffmpeg_clean" }
-                ?.copy(sendIdentityEncoding = false, useSessionCookies = false)
-            val rest = baseProfiles.filterNot { it.label == "vlc_keepalive" || it.label == "ffmpeg_clean" }
-            listOfNotNull(vlcFirst, lavfSecond) + rest
-        } else {
-            baseProfiles
-        }
-        val fastAltProfiles = fullProfiles.filter {
-            it.label in setOf("vlc_keepalive", "ffmpeg_clean", "no_auth_xua", "h2_browser")
-        }.ifEmpty { fullProfiles.take(3) }
+        val vlcClean = baseProfiles.firstOrNull { it.label == "vlc_keepalive" }
+            ?.copy(sendIdentityEncoding = false, useSessionCookies = false)
+        val fullStb = baseProfiles.firstOrNull { it.label == "full" }
+            ?.copy(sendIdentityEncoding = false, useSessionCookies = true)
+        val magStb = baseProfiles.firstOrNull { it.label == "mag_stb" }
+            ?.copy(sendIdentityEncoding = false, useSessionCookies = true)
+        val lavfClean = baseProfiles.firstOrNull { it.label == "ffmpeg_clean" }
+            ?.copy(sendIdentityEncoding = false, useSessionCookies = false)
+        val h2Browser = baseProfiles.firstOrNull { it.label == "h2_browser" }
+            ?.copy(sendIdentityEncoding = false, useSessionCookies = false, useHttp2 = true)
+
+        // Disciplined 4-profile sequence works on XUI.ONE, Xtream-UI, Flussonic, Ministra & custom hosts
+        // without triggering Cloudflare 429/520 rate-limit bursts.
+        val isHttpsStart = startUrl.startsWith("https://", ignoreCase = true)
+        val primaryProfiles = buildList {
+            vlcClean?.let(::add)
+            fullStb?.let(::add)
+            if (magStb != null) {
+                add(magStb)
+            } else {
+                lavfClean?.let(::add)
+            }
+            if (isHttpsStart) h2Browser?.let(::add) else if (magStb != null) lavfClean?.let(::add)
+        }.take(4).ifEmpty { baseProfiles.take(3) }
+
+        val altProfiles = buildList {
+            vlcClean?.let(::add)
+            fullStb?.let(::add)
+        }.ifEmpty { primaryProfiles.take(2) }
 
         val candidateUrls = buildList {
             add(startUrl)
             if (!isLikelyVod) {
-                PortalUrlHelper.buildAlternativeLiveUrls(startUrl).forEach(::add)
-                toggleMacQueryEncoding(startUrl)?.let(::add)
-                stripPlayTokenParam(startUrl)?.let { noTok ->
-                    add(noTok)
-                    PortalUrlHelper.buildAlternativeLiveUrls(noTok).firstOrNull()?.let(::add)
-                }
-                PortalUrlHelper.toggleHttpScheme(startUrl)?.let { toggled ->
-                    add(toggled)
-                    PortalUrlHelper.buildAlternativeLiveUrls(toggled).firstOrNull()?.let(::add)
-                }
+                PortalUrlHelper.buildAlternativeLiveUrls(startUrl).firstOrNull()?.let(::add)
+                PortalUrlHelper.toggleHttpScheme(startUrl)?.let(::add)
             } else {
                 PortalUrlHelper.toggleHttpScheme(startUrl)?.let(::add)
             }
-        }.distinct().take(6)
+        }.distinct().take(3)
 
         val retryableHttpCodes = setOf(
             400, 401, 403, 406, 408, 421, 456, 458,
@@ -589,19 +605,22 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         var lastThrowable: Throwable? = null
         var lastHttpResp: okhttp3.Response? = null
         var lastHttpUrl: String = startUrl
+        var hitRateLimit = false
 
         for ((urlIndex, candidateUrl) in candidateUrls.withIndex()) {
-            val profilesToRun = if (urlIndex == 0) fullProfiles else fastAltProfiles
-            for (profile in profilesToRun) {
+            if (hitRateLimit) break
+            val profilesToRun = if (urlIndex == 0) primaryProfiles else altProfiles
+            for ((profileIdx, profile) in profilesToRun.withIndex()) {
                 try {
+                    val useH2ForThisUrl = profile.useHttp2 && candidateUrl.startsWith("https://", ignoreCase = true)
                     val (resp, finalUrl) = executeOkHttpWithRedirects(
                         startUrl = candidateUrl,
                         headers = profile.headers,
                         rangeHeader = if (profile.sendRange) rangeHeader else null,
                         method = method,
                         useConnectionClose = profile.useConnectionClose,
-                        dropCookieOnRedirect = !profile.useSessionCookies && profile.label != "cookie_only" && profile.label != "cookie_raw_mac",
-                        useHttp2 = profile.useHttp2,
+                        dropCookieOnRedirect = !profile.useSessionCookies,
+                        useHttp2 = useH2ForThisUrl,
                         sendIdentityEncoding = profile.sendIdentityEncoding,
                         useSessionCookies = profile.useSessionCookies,
                     )
@@ -609,12 +628,20 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                         lastHttpResp?.close()
                         return UpstreamResult.OkHttpResp(resp, finalUrl)
                     }
-                    val retryableHttp = resp.code in retryableHttpCodes
                     lastHttpResp?.close()
                     lastHttpResp = resp
                     lastHttpUrl = finalUrl
-                    if (!retryableHttp) {
+                    // Stop immediately on 429 so we never worsen a Cloudflare/server rate limit
+                    if (resp.code == 429) {
+                        hitRateLimit = true
                         return UpstreamResult.OkHttpResp(resp, finalUrl)
+                    }
+                    if (resp.code !in retryableHttpCodes) {
+                        return UpstreamResult.OkHttpResp(resp, finalUrl)
+                    }
+                    // Gentle spacing before retry on 520-526 / 502 / 503 to avoid bot-burst triggers
+                    if (resp.code in 502..526 && profileIdx < profilesToRun.lastIndex) {
+                        runCatching { Thread.sleep(300L) }
                     }
                 } catch (e: Throwable) {
                     lastThrowable = e
@@ -630,8 +657,8 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 }
             }
 
-            // Final per-URL fallback: raw HttpURLConnection (independent Java network stack)
-            if (urlIndex == 0) {
+            // One final independent Java HttpURLConnection attempt on the primary URL only (skip on 429)
+            if (urlIndex == 0 && !hitRateLimit && lastHttpResp?.code !in setOf(404, 429)) {
                 val rawAttempt = runCatching {
                     openRawHttpUrlConnection(
                         startUrl = candidateUrl,
@@ -645,6 +672,10 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     val rawCode = runCatching { raw.conn.responseCode }.getOrDefault(0)
                     if (rawCode in 200..299) {
                         lastHttpResp?.close()
+                        return raw
+                    }
+                    if (rawCode == 429) {
+                        hitRateLimit = true
                         return raw
                     }
                     runCatching { raw.stream.close() }
@@ -714,7 +745,8 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 val location = resp.header("Location")
                 if (location.isNullOrBlank()) return resp to currentUrl
                 resp.close()
-                val next = currentUrl.toHttpUrlOrNull()?.resolve(location)?.toString() ?: location
+                val safeLocation = location.trim().replace(" ", "%20")
+                val next = currentUrl.toHttpUrlOrNull()?.resolve(safeLocation)?.toString() ?: safeLocation
                 currentUrl = next
                 continue
             }
@@ -752,8 +784,9 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 if (location.isNullOrBlank()) {
                     throw IllegalStateException("Redirect missing Location header (HTTP $code)")
                 }
-                currentUrl = currentUrl.toHttpUrlOrNull()?.resolve(location)?.toString()
-                    ?: URL(URL(currentUrl), location).toString()
+                val safeLocation = location.trim().replace(" ", "%20")
+                currentUrl = currentUrl.toHttpUrlOrNull()?.resolve(safeLocation)?.toString()
+                    ?: URL(URL(currentUrl), safeLocation).toString()
                 continue
             }
             val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)

@@ -141,7 +141,7 @@ fun PlayerScreen(
     onZapChannel: (delta: Int) -> Unit,
     onSelectChannel: (StreamItemEntity) -> Unit,
     onOpenExternalPlayer: (url: String, title: String) -> Unit,
-    onRefreshStreamLink: (() -> Unit)? = null,
+    onRefreshStreamLink: (((Boolean) -> Unit) -> Unit)? = null,
     onEngineModeChanged: (PlayerEngineMode) -> Unit = {},
     onDecoderModeChanged: (DecoderMode) -> Unit = {},
     onUseTextureViewChanged: (Boolean) -> Unit = {},
@@ -181,7 +181,8 @@ fun PlayerScreen(
     var activeEngine by remember(request.streamUrl, engineMode) { mutableStateOf(initialEngine) }
     var hasTriedOtherEngine by remember(request.streamUrl, engineMode) { mutableStateOf(false) }
     var hasTriedSwFallback by remember(request.streamUrl, engineMode) { mutableStateOf(false) }
-    var hasRenderedVideoFrame by remember(request.streamUrl, activeEngine, activeDecoder, reloadNonce) {
+    val effectiveReloadKey = reloadNonce + request.refreshNonce
+    var hasRenderedVideoFrame by remember(request.streamUrl, activeEngine, activeDecoder, effectiveReloadKey) {
         mutableStateOf(false)
     }
 
@@ -192,8 +193,8 @@ fun PlayerScreen(
             isLive = request.isLive,
         )
     }
-    var attemptIndex by remember(request.streamUrl, activeEngine) { mutableIntStateOf(0) }
-    var recoveryLabel by remember(request.streamUrl) { mutableStateOf<String?>(null) }
+    var attemptIndex by remember(request.streamUrl, activeEngine, request.refreshNonce) { mutableIntStateOf(0) }
+    var recoveryLabel by remember(request.streamUrl, request.refreshNonce) { mutableStateOf<String?>(null) }
     var resolutionBadge by remember(request.streamUrl) { mutableStateOf<String?>(null) }
     var videoWidth by remember(request.streamUrl) { mutableIntStateOf(0) }
     var videoHeight by remember(request.streamUrl) { mutableIntStateOf(0) }
@@ -203,15 +204,15 @@ fun PlayerScreen(
 
     val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
     val activeStreamUrl = currentAttempt.url
-    var bypassProxyForMpv by remember(request.streamUrl, reloadNonce) { mutableStateOf(false) }
-    var bypassProxyForExo by remember(request.streamUrl, reloadNonce) { mutableStateOf(false) }
-    var mpvPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce, bypassProxyForMpv) {
+    var bypassProxyForMpv by remember(request.streamUrl, effectiveReloadKey) { mutableStateOf(false) }
+    var bypassProxyForExo by remember(request.streamUrl, effectiveReloadKey) { mutableStateOf(false) }
+    var mpvPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, bypassProxyForMpv) {
         mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForMpv) currentAttempt.url else null)
     }
-    var exoPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce, bypassProxyForExo) {
+    var exoPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, bypassProxyForExo) {
         mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForExo) currentAttempt.url else null)
     }
-    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine, bypassProxyForMpv, bypassProxyForExo) {
+    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, activeEngine, bypassProxyForMpv, bypassProxyForExo) {
         val proxy = localStreamProxy
         val headers = StreamPlayerEngine.sanitizeHeaders(request.headers, currentAttempt.userAgent)
         when (activeEngine) {
@@ -325,6 +326,14 @@ fun PlayerScreen(
             lastSpecificError = detailedMessage
         }
 
+        // Stop immediately on HTTP 429 so we never spam a rate-limiting server or trigger an IP ban
+        if (detailedMessage.contains("HTTP 429", ignoreCase = true)) {
+            isBuffering = false
+            recoveryLabel = null
+            playbackError = detailedMessage
+            return
+        }
+
         // If the local proxy hit SocketException / Connection reset / EOF / Cloudflare 520-526, try engine directly!
         val isResetOrProxyFailure = detailedMessage.contains("Connection reset", ignoreCase = true) ||
             detailedMessage.contains("SocketException", ignoreCase = true) ||
@@ -364,7 +373,18 @@ fun PlayerScreen(
             isBuffering = true
             hasRenderedVideoFrame = false
             recoveryLabel = "Refreshing token..."
-            onRefreshStreamLink.invoke()
+            onRefreshStreamLink.invoke { succeeded ->
+                if (!succeeded) {
+                    if (engineMode == PlayerEngineMode.AUTO && !hasTriedOtherEngine) {
+                        val targetName = if (activeEngine == ActiveEngine.MPV) "ExoPlayer Pro" else "mpv HEVC"
+                        switchToOtherEngine("→ $targetName")
+                    } else {
+                        isBuffering = false
+                        recoveryLabel = null
+                        playbackError = detailedMessage
+                    }
+                }
+            }
             return
         }
 
@@ -396,7 +416,7 @@ fun PlayerScreen(
     }
 
     // Black-Screen Watchdog: if no video frame renders within 11s, auto-switch SW decoder -> other engine!
-    LaunchedEffect(request.streamUrl, activeEngine, activeDecoder, attemptIndex, reloadNonce, hasRenderedVideoFrame) {
+    LaunchedEffect(request.streamUrl, activeEngine, activeDecoder, attemptIndex, effectiveReloadKey, hasRenderedVideoFrame) {
         if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
         delay(11_000L)
         if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
@@ -553,7 +573,7 @@ fun PlayerScreen(
                         useTextureView = useTextureView,
                         isLive = request.isLive,
                         initialPositionMs = request.initialPositionMs,
-                        reloadKey = reloadNonce,
+                        reloadKey = effectiveReloadKey,
                         onControllerReady = { mpvController = it },
                         onIsPlayingChanged = { isPlaying = it },
                         onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
@@ -605,7 +625,7 @@ fun PlayerScreen(
                         baseHeaders = request.headers,
                         initialPositionMs = request.initialPositionMs,
                         isLive = request.isLive,
-                        reloadKey = reloadNonce,
+                        reloadKey = effectiveReloadKey,
                         onControllerReady = { exoController = it },
                         onIsPlayingChanged = { isPlaying = it },
                         onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
@@ -713,9 +733,23 @@ fun PlayerScreen(
                                 recoveryLabel = null
                                 hasTriedOtherEngine = false
                                 hasTriedSwFallback = false
+                                hasAutoRefreshedStalkerLink = false
+                                bypassProxyForMpv = false
+                                bypassProxyForExo = false
                                 attemptIndex = 0
-                                reloadNonce++
-                                onRefreshStreamLink?.invoke()
+                                if (onRefreshStreamLink != null) {
+                                    isBuffering = true
+                                    recoveryLabel = "Refreshing token..."
+                                    onRefreshStreamLink.invoke { succeeded ->
+                                        if (!succeeded) {
+                                            recoveryLabel = null
+                                            reloadNonce++
+                                        }
+                                    }
+                                } else {
+                                    isBuffering = true
+                                    reloadNonce++
+                                }
                             },
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.primary,
@@ -743,6 +777,40 @@ fun PlayerScreen(
                             ) {
                                 Icon(Icons.Rounded.SwapHoriz, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                                 Text(altEngineLabel, color = TextPrimary)
+                            }
+                        }
+                        val altFormatIdx = remember(recoveryAttempts, attemptIndex) {
+                            recoveryAttempts.indexOfFirst {
+                                it.url != currentAttempt.url &&
+                                    (it.label.contains("HLS", true) || it.label.contains("MPEG-TS", true))
+                            }
+                        }
+                        if (request.isLive && altFormatIdx >= 0 && altFormatIdx != attemptIndex) {
+                            val altFormatLabel = if (currentAttempt.url.contains("m3u8", true)) "Try TS" else "Try HLS"
+                            Surface(
+                                onClick = {
+                                    playbackError = null
+                                    lastSpecificError = null
+                                    localStreamProxy?.clearLastError()
+                                    bypassProxyForMpv = false
+                                    bypassProxyForExo = false
+                                    isBuffering = true
+                                    attemptIndex = altFormatIdx
+                                    recoveryLabel = altFormatLabel
+                                    reloadNonce++
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = ObsidianSurfaceElevated,
+                                border = BorderStroke(1.dp, ObsidianBorder),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Tv, contentDescription = null, tint = CatchupTeal, modifier = Modifier.size(18.dp))
+                                    Text(altFormatLabel, color = TextPrimary)
+                                }
                             }
                         }
                         if (activeDecoder != DecoderMode.SW) {
@@ -849,10 +917,11 @@ fun PlayerScreen(
                                 contentColor = OnlineEmerald,
                             )
                             resolutionBadge?.let { resLabel ->
+                                val isUltra = resLabel.startsWith("4K") || resLabel.startsWith("8K")
                                 QualityBadge(
                                     label = resLabel,
-                                    containerColor = if (resLabel == "4K UHD") RatingAmber.copy(alpha = 0.24f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                                    contentColor = if (resLabel == "4K UHD") RatingAmber else MaterialTheme.colorScheme.primary,
+                                    containerColor = if (isUltra) RatingAmber.copy(alpha = 0.24f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                                    contentColor = if (isUltra) RatingAmber else MaterialTheme.colorScheme.primary,
                                 )
                             }
                         }
@@ -1173,7 +1242,7 @@ fun PlayerScreen(
             }
         }
 
-        // Unified Audio / Subtitle Track Selector Panel (works on BOTH LibVLC and ExoPlayer!)
+        // Unified Audio / Subtitle Track Selector Panel (works on BOTH mpv-android and ExoPlayer!)
         if (showTracksPanel) {
             Surface(
                 shape = RoundedCornerShape(22.dp),

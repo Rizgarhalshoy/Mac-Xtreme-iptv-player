@@ -340,9 +340,17 @@ object PortalUrlHelper {
 
     fun toggleHttpScheme(url: String): String? {
         val normalized = normalizeServerUrl(url)
+        val uri = runCatching { Uri.parse(normalized) }.getOrNull() ?: return null
+        val port = uri.port
         return when {
-            normalized.startsWith("http://", ignoreCase = true) -> "https://" + normalized.substring(7)
-            normalized.startsWith("https://", ignoreCase = true) -> "http://" + normalized.substring(8)
+            normalized.startsWith("http://", ignoreCase = true) && (port == -1 || port == 80) -> {
+                val withoutScheme = normalized.substring(7).replaceFirst(Regex("""^([^/:]+):80(?=/|$)"""), "$1")
+                "https://$withoutScheme"
+            }
+            normalized.startsWith("https://", ignoreCase = true) && (port == -1 || port == 443) -> {
+                val withoutScheme = normalized.substring(8).replaceFirst(Regex("""^([^/:]+):443(?=/|$)"""), "$1")
+                "http://$withoutScheme"
+            }
             else -> null
         }
     }

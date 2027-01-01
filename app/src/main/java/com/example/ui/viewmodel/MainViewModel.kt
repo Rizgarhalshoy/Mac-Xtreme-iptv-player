@@ -70,6 +70,7 @@ data class PlaybackRequest(
     val isCatchup: Boolean = false,
     val epgChannelId: String = "",
     val headers: Map<String, String> = emptyMap(),
+    val refreshNonce: Int = 0,
 )
 
 sealed class AppOverlayScreen {
@@ -510,9 +511,15 @@ class MainViewModel(
         }
     }
 
-    fun refreshActivePlayerLink(request: PlaybackRequest) {
-        val portal = activePortal.value ?: return
-        if (portal.type != PortalType.STALKER || request.cmd.isBlank()) return
+    fun refreshActivePlayerLink(
+        request: PlaybackRequest,
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        val portal = activePortal.value
+        if (portal == null || portal.type != PortalType.STALKER || request.cmd.isBlank()) {
+            onComplete(false)
+            return
+        }
         viewModelScope.launch {
             val freshUrl = runCatching {
                 repository.resolvePlayableUrl(
@@ -537,8 +544,12 @@ class MainViewModel(
                     request.copy(
                         streamUrl = freshUrl,
                         headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, freshUrl),
+                        refreshNonce = request.refreshNonce + 1,
                     )
                 )
+                onComplete(true)
+            } else {
+                onComplete(false)
             }
         }
     }

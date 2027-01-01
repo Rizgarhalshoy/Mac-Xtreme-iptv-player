@@ -372,6 +372,7 @@ object StreamPlayerEngine {
                 401 -> "HTTP 401 — Unauthorized (check account or MAC)"
                 403 -> "HTTP 403 — Access denied (IP/User-Agent blocked or token expired)"
                 404 -> "HTTP 404 — Channel stream offline or link expired"
+                429 -> "HTTP 429 — Server rate-limited requests (wait a few seconds and tap Retry)"
                 456, 458 -> "HTTP ${cause.responseCode} — Provider session limit or geo-block"
                 in 520..526 -> {
                     val uri = cause.dataSpec.uri
