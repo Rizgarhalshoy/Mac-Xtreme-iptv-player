@@ -54,17 +54,30 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         val headers: Map<String, String>,
         val sendRange: Boolean,
         val useConnectionClose: Boolean,
+        val useHttp2: Boolean = false,
+        val sendIdentityEncoding: Boolean = true,
     )
 
     private val streamClient: OkHttpClient = baseClient.newBuilder()
         .protocols(listOf(Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)
+        .build()
+
+    // Dedicated HTTP/2 + HTTP/1.1 client for Cloudflare-fronted HTTPS portals (fixes some HTTP 520 edge quirks)
+    private val h2Client: OkHttpClient = baseClient.newBuilder()
+        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val targets = ConcurrentHashMap<String, ProxyTarget>()
@@ -265,19 +278,26 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         out: BufferedOutputStream,
     ) {
         if (code !in 200..299) {
-            val snippet = runCatching {
-                inputStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-                    .replace(Regex("<[^>]+>"), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                    .take(110)
-            }.getOrDefault("")
             val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
-            val cfHint = if (code in 520..526) "Cloudflare/Origin " else ""
-            val detail = buildString {
-                append("${cfHint}HTTP $code")
-                if (host.isNotBlank()) append(" ($host)")
-                if (snippet.isNotBlank() && !snippet.equals("null", true)) append(": $snippet")
+            val detail = if (code in 520..526) {
+                buildString {
+                    append("Cloudflare HTTP $code")
+                    if (host.isNotBlank()) append(" ($host)")
+                    append(" — Origin server error (channel offline, blocked IP/VPN, or server overload)")
+                }
+            } else {
+                val snippet = runCatching {
+                    inputStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+                        .replace(Regex("<[^>]+>"), " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(120)
+                }.getOrDefault("")
+                buildString {
+                    append("HTTP $code")
+                    if (host.isNotBlank()) append(" ($host)")
+                    if (snippet.isNotBlank() && !snippet.equals("null", true)) append(": $snippet")
+                }
             }
             lastErrorRef.set(detail)
             writeSimpleError(out, code, message, detail)
@@ -419,6 +439,17 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             cleanedBase.entries.firstOrNull { it.key.equals("Referer", true) }?.let { put("Referer", it.value) }
         }
 
+        // Some Stalker panels expect raw unencoded colons in Cookie: mac=00:1A:79:...
+        val rawCookieHeader = cleanedBase.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
+            ?.replace("%3A", ":", ignoreCase = true)
+        val unencodedCookie = if (!rawCookieHeader.isNullOrBlank() && rawCookieHeader != cleanedBase["Cookie"]) {
+            linkedMapOf<String, String>("User-Agent" to origUa, "Accept" to "*/*", "Cookie" to rawCookieHeader).apply {
+                cleanedBase.entries.firstOrNull { it.key.equals("Referer", true) }?.let { put("Referer", it.value) }
+            }
+        } else {
+            null
+        }
+
         val uaOnly = linkedMapOf(
             "User-Agent" to origUa,
             "Accept" to "*/*",
@@ -449,17 +480,20 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             "Accept" to "*/*",
         )
 
-        return listOf(
-            RequestProfile("full", cleanedBase, sendRange = isLikelyVod, useConnectionClose = false),
-            RequestProfile("no_auth_xua", noAuthOrXua, sendRange = isLikelyVod, useConnectionClose = false),
-            RequestProfile("cookie_only", cookieOnly, sendRange = false, useConnectionClose = true),
-            RequestProfile("ua_only", uaOnly, sendRange = false, useConnectionClose = false),
-            RequestProfile("vlc_keepalive", vlcKeepAlive, sendRange = false, useConnectionClose = false),
-            RequestProfile("mpv_clean", mpvClean, sendRange = false, useConnectionClose = true),
-            RequestProfile("ffmpeg_clean", ffmpegMinimal, sendRange = false, useConnectionClose = true),
-            RequestProfile("smarters_clean", smartersMinimal, sendRange = false, useConnectionClose = true),
-            RequestProfile("chrome_clean", chromeClean, sendRange = false, useConnectionClose = false),
-        )
+        return buildList {
+            add(RequestProfile("full", cleanedBase, sendRange = isLikelyVod, useConnectionClose = false))
+            add(RequestProfile("no_auth_xua", noAuthOrXua, sendRange = isLikelyVod, useConnectionClose = false))
+            if (unencodedCookie != null) {
+                add(RequestProfile("cookie_raw_mac", unencodedCookie, sendRange = false, useConnectionClose = false))
+            }
+            add(RequestProfile("cookie_only", cookieOnly, sendRange = false, useConnectionClose = true))
+            add(RequestProfile("ua_only", uaOnly, sendRange = false, useConnectionClose = false))
+            add(RequestProfile("vlc_keepalive", vlcKeepAlive, sendRange = false, useConnectionClose = false))
+            add(RequestProfile("mpv_clean", mpvClean, sendRange = false, useConnectionClose = true))
+            add(RequestProfile("ffmpeg_clean", ffmpegMinimal, sendRange = false, useConnectionClose = true))
+            add(RequestProfile("smarters_clean", smartersMinimal, sendRange = false, useConnectionClose = true))
+            add(RequestProfile("h2_browser", chromeClean, sendRange = false, useConnectionClose = false, useHttp2 = true, sendIdentityEncoding = false))
+        }
     }
 
     private fun openUpstreamWithFallback(
@@ -469,67 +503,101 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         method: String,
         isLikelyVod: Boolean,
     ): UpstreamResult {
-        val profiles = buildRequestProfiles(baseHeaders, isLikelyVod)
+        val fullProfiles = buildRequestProfiles(baseHeaders, isLikelyVod)
+        val fastAltProfiles = fullProfiles.filter {
+            it.label in setOf("full", "no_auth_xua", "vlc_keepalive", "h2_browser")
+        }.ifEmpty { fullProfiles.take(3) }
+
+        val candidateUrls = buildList {
+            add(startUrl)
+            if (!isLikelyVod) {
+                PortalUrlHelper.buildAlternativeLiveUrls(startUrl).forEach(::add)
+                PortalUrlHelper.toggleHttpScheme(startUrl)?.let { toggled ->
+                    add(toggled)
+                    PortalUrlHelper.buildAlternativeLiveUrls(toggled).firstOrNull()?.let(::add)
+                }
+            } else {
+                PortalUrlHelper.toggleHttpScheme(startUrl)?.let(::add)
+            }
+        }.distinct().take(4)
+
+        val retryableHttpCodes = setOf(
+            400, 401, 403, 406, 408, 421, 456, 458,
+            500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526,
+        )
+
         var lastThrowable: Throwable? = null
         var lastHttpResp: okhttp3.Response? = null
         var lastHttpUrl: String = startUrl
 
-        for (profile in profiles) {
-            try {
-                val (resp, finalUrl) = executeOkHttpWithRedirects(
-                    startUrl = startUrl,
-                    headers = profile.headers,
-                    rangeHeader = if (profile.sendRange) rangeHeader else null,
-                    method = method,
-                    useConnectionClose = profile.useConnectionClose,
-                    dropCookieOnRedirect = profile.label != "full" && profile.label != "cookie_only",
-                )
-                if (resp.isSuccessful) {
+        for ((urlIndex, candidateUrl) in candidateUrls.withIndex()) {
+            val profilesToRun = if (urlIndex == 0) fullProfiles else fastAltProfiles
+            for (profile in profilesToRun) {
+                try {
+                    val (resp, finalUrl) = executeOkHttpWithRedirects(
+                        startUrl = candidateUrl,
+                        headers = profile.headers,
+                        rangeHeader = if (profile.sendRange) rangeHeader else null,
+                        method = method,
+                        useConnectionClose = profile.useConnectionClose,
+                        dropCookieOnRedirect = profile.label != "full" && profile.label != "cookie_only" && profile.label != "cookie_raw_mac",
+                        useHttp2 = profile.useHttp2,
+                        sendIdentityEncoding = profile.sendIdentityEncoding,
+                    )
+                    if (resp.isSuccessful) {
+                        lastHttpResp?.close()
+                        return UpstreamResult.OkHttpResp(resp, finalUrl)
+                    }
+                    val retryableHttp = resp.code in retryableHttpCodes
                     lastHttpResp?.close()
-                    return UpstreamResult.OkHttpResp(resp, finalUrl)
-                }
-                val retryableHttp = resp.code in setOf(
-                    400, 401, 403, 406, 408, 421, 456, 458,
-                    500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526,
-                )
-                lastHttpResp?.close()
-                lastHttpResp = resp
-                lastHttpUrl = finalUrl
-                if (!retryableHttp) {
-                    return UpstreamResult.OkHttpResp(resp, finalUrl)
-                }
-            } catch (e: Throwable) {
-                lastThrowable = e
-                val retryableErr = e is SocketException ||
-                    e is EOFException ||
-                    e is ProtocolException ||
-                    e is SSLException ||
-                    (e.message?.contains("reset", ignoreCase = true) == true) ||
-                    (e.message?.contains("unexpected end of stream", ignoreCase = true) == true)
-                if (!retryableErr) {
-                    throw e
+                    lastHttpResp = resp
+                    lastHttpUrl = finalUrl
+                    if (!retryableHttp) {
+                        return UpstreamResult.OkHttpResp(resp, finalUrl)
+                    }
+                } catch (e: Throwable) {
+                    lastThrowable = e
+                    val retryableErr = e is SocketException ||
+                        e is EOFException ||
+                        e is ProtocolException ||
+                        e is SSLException ||
+                        (e.message?.contains("reset", ignoreCase = true) == true) ||
+                        (e.message?.contains("unexpected end of stream", ignoreCase = true) == true)
+                    if (!retryableErr) {
+                        if (urlIndex == candidateUrls.lastIndex) throw e else break
+                    }
                 }
             }
-        }
 
-        // Final fallback: raw HttpURLConnection (bypasses OkHttp framing/HTTP quirks completely)
-        val rawAttempt = runCatching {
-            openRawHttpUrlConnection(
-                startUrl = startUrl,
-                userAgent = "VLC/3.0.20 LibVLC/3.0.20",
-                rangeHeader = if (isLikelyVod) rangeHeader else null,
-                method = method,
-            )
-        }
-        rawAttempt.getOrNull()?.let { raw ->
-            lastHttpResp?.close()
-            return raw
+            // Final per-URL fallback: raw HttpURLConnection (independent Java network stack)
+            if (urlIndex == 0) {
+                val rawAttempt = runCatching {
+                    openRawHttpUrlConnection(
+                        startUrl = candidateUrl,
+                        userAgent = "VLC/3.0.20 LibVLC/3.0.20",
+                        rangeHeader = if (isLikelyVod) rangeHeader else null,
+                        method = method,
+                    )
+                }
+                val raw = rawAttempt.getOrNull()
+                if (raw != null) {
+                    val rawCode = runCatching { raw.conn.responseCode }.getOrDefault(0)
+                    if (rawCode in 200..299) {
+                        lastHttpResp?.close()
+                        return raw
+                    }
+                    runCatching { raw.stream.close() }
+                    runCatching { raw.conn.disconnect() }
+                } else if (lastThrowable == null) {
+                    lastThrowable = rawAttempt.exceptionOrNull()
+                }
+            }
         }
 
         if (lastHttpResp != null) {
             return UpstreamResult.OkHttpResp(lastHttpResp, lastHttpUrl)
         }
-        throw (rawAttempt.exceptionOrNull() ?: lastThrowable ?: IllegalStateException("Stream connection failed"))
+        throw (lastThrowable ?: IllegalStateException("Stream connection failed"))
     }
 
     private fun executeOkHttpWithRedirects(
@@ -539,9 +607,12 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         method: String,
         useConnectionClose: Boolean,
         dropCookieOnRedirect: Boolean = false,
+        useHttp2: Boolean = false,
+        sendIdentityEncoding: Boolean = true,
     ): Pair<okhttp3.Response, String> {
         var currentUrl = startUrl
         val startHost = startUrl.toHttpUrlOrNull()?.host.orEmpty()
+        val client = if (useHttp2) h2Client else streamClient
 
         for (hop in 0..8) {
             val reqBuilder = Request.Builder().url(currentUrl)
@@ -562,7 +633,9 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 }
                 reqBuilder.header(k, v)
             }
-            reqBuilder.header("Accept-Encoding", "identity")
+            if (sendIdentityEncoding) {
+                reqBuilder.header("Accept-Encoding", "identity")
+            }
             if (useConnectionClose) {
                 reqBuilder.header("Connection", "close")
             }
@@ -570,7 +643,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 reqBuilder.header("Range", rangeHeader)
             }
 
-            val resp = streamClient.newCall(reqBuilder.build()).execute()
+            val resp = client.newCall(reqBuilder.build()).execute()
             if (resp.code in setOf(301, 302, 303, 307, 308)) {
                 val location = resp.header("Location")
                 if (location.isNullOrBlank()) return resp to currentUrl

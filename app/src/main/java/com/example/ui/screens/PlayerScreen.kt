@@ -298,6 +298,9 @@ fun PlayerScreen(
         val nextEngine = if (activeEngine == ActiveEngine.MPV) ActiveEngine.EXO else ActiveEngine.MPV
         hasTriedOtherEngine = true
         localStreamProxy?.clearLastError()
+        bypassProxyForMpv = false
+        bypassProxyForExo = false
+        activeDecoder = defaultDecoderMode
         playbackError = null
         isBuffering = true
         hasRenderedVideoFrame = false
@@ -322,11 +325,13 @@ fun PlayerScreen(
             lastSpecificError = detailedMessage
         }
 
-        // If the local proxy hit SocketException / Connection reset / EOF, bypass proxy once!
+        // If the local proxy hit SocketException / Connection reset / EOF / Cloudflare 520-526, try engine directly!
         val isResetOrProxyFailure = detailedMessage.contains("Connection reset", ignoreCase = true) ||
             detailedMessage.contains("SocketException", ignoreCase = true) ||
             detailedMessage.contains("EOFException", ignoreCase = true) ||
-            detailedMessage.contains("Unexpected end of stream", ignoreCase = true)
+            detailedMessage.contains("Unexpected end of stream", ignoreCase = true) ||
+            detailedMessage.contains("Cloudflare", ignoreCase = true) ||
+            listOf("520", "521", "522", "523", "524", "525", "526").any { detailedMessage.contains(it) }
         if (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv && localStreamProxy != null && isResetOrProxyFailure) {
             localStreamProxy.clearLastError()
             bypassProxyForMpv = true
@@ -353,6 +358,8 @@ fun PlayerScreen(
         if (isTokenizedStalker && isServerOrTokenError && !hasAutoRefreshedStalkerLink && onRefreshStreamLink != null) {
             hasAutoRefreshedStalkerLink = true
             localStreamProxy?.clearLastError()
+            bypassProxyForMpv = false
+            bypassProxyForExo = false
             playbackError = null
             isBuffering = true
             hasRenderedVideoFrame = false
@@ -388,10 +395,10 @@ fun PlayerScreen(
         playbackError = detailedMessage
     }
 
-    // Black-Screen Watchdog: if no video frame renders within 8s, auto-switch SW decoder -> other engine!
+    // Black-Screen Watchdog: if no video frame renders within 11s, auto-switch SW decoder -> other engine!
     LaunchedEffect(request.streamUrl, activeEngine, activeDecoder, attemptIndex, reloadNonce, hasRenderedVideoFrame) {
         if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
-        delay(8_500L)
+        delay(11_000L)
         if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
         when {
             !hasTriedSwFallback && activeDecoder != DecoderMode.SW -> {
