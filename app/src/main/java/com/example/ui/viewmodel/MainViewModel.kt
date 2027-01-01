@@ -197,6 +197,12 @@ class MainViewModel(
     private val _liveCategoryId = MutableStateFlow("ALL")
     val liveCategoryId: StateFlow<String> = _liveCategoryId.asStateFlow()
 
+    private val _liveShowingCategories = MutableStateFlow(true)
+    val liveShowingCategories: StateFlow<Boolean> = _liveShowingCategories.asStateFlow()
+
+    private val _liveCategoriesGridMode = MutableStateFlow(true)
+    val liveCategoriesGridMode: StateFlow<Boolean> = _liveCategoriesGridMode.asStateFlow()
+
     private val _liveSearch = MutableStateFlow("")
     val liveSearch: StateFlow<String> = _liveSearch.asStateFlow()
 
@@ -291,7 +297,18 @@ class MainViewModel(
             _pendingUnlockCategoryId.value = catId
         } else {
             _liveCategoryId.value = catId
+            _liveSearch.value = ""
+            _liveShowingCategories.value = false
         }
+    }
+
+    fun backToLiveCategories() {
+        _liveSearch.value = ""
+        _liveShowingCategories.value = true
+    }
+
+    fun toggleLiveCategoriesGridMode() {
+        _liveCategoriesGridMode.value = !_liveCategoriesGridMode.value
     }
 
     fun dismissUnlockDialog() {
@@ -301,6 +318,8 @@ class MainViewModel(
     fun confirmUnlockCategory(catId: String) {
         _unlockedCategoryIds.value = _unlockedCategoryIds.value + catId
         _liveCategoryId.value = catId
+        _liveSearch.value = ""
+        _liveShowingCategories.value = false
         _pendingUnlockCategoryId.value = null
     }
 
@@ -957,6 +976,7 @@ class MainViewModel(
 
     private fun resetFilters() {
         _liveCategoryId.value = "ALL"
+        _liveShowingCategories.value = true
         _movieCategoryId.value = "ALL"
         _seriesCategoryId.value = "ALL"
         _liveSearch.value = ""

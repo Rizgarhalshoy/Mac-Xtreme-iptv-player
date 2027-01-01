@@ -71,14 +71,18 @@ object VlcPlayerEngine {
             media.addOption(":http-continuous")
         }
 
-        val userAgent = userAgentOverride?.takeIf { it.isNotBlank() }
-            ?: headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-            ?: "IPTVSmartersPro"
-        media.addOption(":http-user-agent=$userAgent")
+        val isLoopbackProxy = url.trim().startsWith("http://127.0.0.1:", ignoreCase = true)
+        if (!isLoopbackProxy) {
+            val userAgent = userAgentOverride?.takeIf { it.isNotBlank() }
+                ?: headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                ?: "IPTVSmartersPro"
+            // Sanitize semicolons/colons in UA only if needed; direct non-proxy HTTP URLs still work
+            media.addOption(":http-user-agent=$userAgent")
 
-        val referer = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
-        if (!referer.isNullOrBlank()) {
-            media.addOption(":http-referrer=$referer")
+            val referer = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            if (!referer.isNullOrBlank()) {
+                media.addOption(":http-referrer=$referer")
+            }
         }
 
         return media

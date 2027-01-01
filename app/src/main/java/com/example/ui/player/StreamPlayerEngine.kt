@@ -131,7 +131,9 @@ object StreamPlayerEngine {
             ?.takeIf { it.isNotBlank() }
             ?: "IPTVSmartersPro"
         val initialHint = detectFormatHint(cleanOriginal, isLive)
-        val altUrls = PortalUrlHelper.buildAlternativeLiveUrls(cleanOriginal)
+        val hasOneTimeToken = cleanOriginal.contains("play_token=", ignoreCase = true) ||
+            cleanOriginal.contains("token=", ignoreCase = true)
+        val altUrls = if (hasOneTimeToken) emptyList() else PortalUrlHelper.buildAlternativeLiveUrls(cleanOriginal)
 
         val attempts = linkedSetOf<PlaybackAttempt>()
 
@@ -177,9 +179,11 @@ object StreamPlayerEngine {
         }
 
         // 6. Alternate http <-> https scheme (no TLS bypass)
-        PortalUrlHelper.toggleHttpScheme(cleanOriginal)?.let { toggled ->
-            val schemeLabel = if (toggled.startsWith("https://", true)) "HTTPS" else "HTTP"
-            attempts += PlaybackAttempt(toggled, detectFormatHint(toggled, isLive), primaryUa, false, schemeLabel)
+        if (!hasOneTimeToken) {
+            PortalUrlHelper.toggleHttpScheme(cleanOriginal)?.let { toggled ->
+                val schemeLabel = if (toggled.startsWith("https://", true)) "HTTPS" else "HTTP"
+                attempts += PlaybackAttempt(toggled, detectFormatHint(toggled, isLive), primaryUa, false, schemeLabel)
+            }
         }
 
         return attempts.toList().take(maxAttempts)

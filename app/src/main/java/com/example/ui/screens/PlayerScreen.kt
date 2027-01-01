@@ -15,6 +15,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -112,14 +114,19 @@ import com.example.ui.theme.OnlineEmerald
 import com.example.ui.theme.RatingAmber
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.data.remote.LocalStreamProxy
 import com.example.ui.viewmodel.PlaybackRequest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlayerScreen(
     request: PlaybackRequest,
     okHttpClient: OkHttpClient,
+    localStreamProxy: LocalStreamProxy? = null,
     bufferProfile: BufferProfile,
     defaultAspectRatio: AspectRatioMode,
     defaultEngineMode: PlayerEngineMode = PlayerEngineMode.AUTO,
@@ -198,6 +205,22 @@ fun PlayerScreen(
 
     val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
     val activeStreamUrl = currentAttempt.url
+    var vlcPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce) {
+        mutableStateOf<String?>(if (localStreamProxy == null) currentAttempt.url else null)
+    }
+    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine) {
+        if (activeEngine != ActiveEngine.VLC) return@LaunchedEffect
+        val proxy = localStreamProxy
+        if (proxy == null) {
+            vlcPlayableUrl = currentAttempt.url
+            return@LaunchedEffect
+        }
+        val headers = StreamPlayerEngine.sanitizeHeaders(request.headers, currentAttempt.userAgent)
+        vlcPlayableUrl = withContext(Dispatchers.IO) {
+            proxy.register(currentAttempt.url, headers)
+        }
+    }
+    var lastSpecificError by remember(request.streamUrl) { mutableStateOf<String?>(null) }
 
     var vlcController by remember { mutableStateOf<VlcPlayerController?>(null) }
     var exoController by remember { mutableStateOf<ExoPlayerController?>(null) }
@@ -264,11 +287,22 @@ fun PlayerScreen(
     }
 
     fun handleEngineError(errorMessage: String) {
+        val proxyErr = localStreamProxy?.lastUpstreamError
+        val detailedMessage = when {
+            !proxyErr.isNullOrBlank() -> proxyErr
+            !errorMessage.contains("could not open or decode", ignoreCase = true) -> errorMessage
+            !lastSpecificError.isNullOrBlank() -> lastSpecificError!!
+            else -> errorMessage
+        }
+        if (!proxyErr.isNullOrBlank() || !errorMessage.contains("could not open or decode", ignoreCase = true)) {
+            lastSpecificError = detailedMessage
+        }
+
         val nextIdx = attemptIndex + 1
-        // Try alternate URL (.m3u8 <-> .ts) or User-Agent on current engine first
-        if (nextIdx < recoveryAttempts.size) {
+        // On Stalker one-time token URLs, don't waste 5 retries burning a dead link — switch engine fast!
+        val isTokenizedStalker = request.cmd.isNotBlank() && StreamPlayerEngine.requiresCookieHeader(request.headers)
+        if (!isTokenizedStalker && nextIdx < recoveryAttempts.size) {
             val nextAttempt = recoveryAttempts[nextIdx]
-            // On LibVLC skip ExoPlayer-specific legacy HTTP flag duplicates
             if (activeEngine == ActiveEngine.VLC && nextAttempt.useLegacyHttpStack && nextIdx + 1 < recoveryAttempts.size) {
                 attemptIndex = nextIdx + 1
                 recoveryLabel = recoveryAttempts[nextIdx + 1].label.ifBlank { "Retry" }
@@ -289,7 +323,7 @@ fun PlayerScreen(
         }
         isBuffering = false
         recoveryLabel = null
-        playbackError = errorMessage
+        playbackError = detailedMessage
     }
 
     // Black-Screen Watchdog: if no video frame renders within 8s, auto-switch SW decoder -> other engine!
@@ -437,40 +471,45 @@ fun PlayerScreen(
     ) {
         // Active Universal Video Engine (Built-in LibVLC OR Media3 ExoPlayer with TextureView)
         when (activeEngine) {
-            ActiveEngine.VLC -> VlcPlayerSurface(
-                url = currentAttempt.url,
-                headers = request.headers,
-                userAgentOverride = currentAttempt.userAgent,
-                bufferProfile = bufferProfile,
-                decoderMode = activeDecoder,
-                aspectRatioMode = aspectMode,
-                useTextureView = useTextureView,
-                isLive = request.isLive,
-                initialPositionMs = request.initialPositionMs,
-                reloadKey = reloadNonce,
-                onControllerReady = { vlcController = it },
-                onIsPlayingChanged = { isPlaying = it },
-                onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
-                onVideoFrameReady = {
-                    hasRenderedVideoFrame = true
-                    playbackError = null
-                    recoveryLabel = null
-                    isBuffering = false
-                },
-                onResolutionChanged = { w, h ->
-                    resolutionBadge = formatResolution(w, h)
-                },
-                onTimeChanged = { pos, dur ->
-                    positionMs = pos
-                    durationMs = dur
-                },
-                onTracksUpdated = { a, s ->
-                    audioTracks = a
-                    subtitleTracks = s
-                },
-                onError = { err -> handleEngineError(err) },
-                modifier = Modifier.fillMaxSize(),
-            )
+            ActiveEngine.VLC -> {
+                val resolvedVlcUrl = vlcPlayableUrl
+                if (resolvedVlcUrl != null) {
+                    VlcPlayerSurface(
+                        url = resolvedVlcUrl,
+                        headers = request.headers,
+                        userAgentOverride = currentAttempt.userAgent,
+                        bufferProfile = bufferProfile,
+                        decoderMode = activeDecoder,
+                        aspectRatioMode = aspectMode,
+                        useTextureView = useTextureView,
+                        isLive = request.isLive,
+                        initialPositionMs = request.initialPositionMs,
+                        reloadKey = reloadNonce,
+                        onControllerReady = { vlcController = it },
+                        onIsPlayingChanged = { isPlaying = it },
+                        onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
+                        onVideoFrameReady = {
+                            hasRenderedVideoFrame = true
+                            playbackError = null
+                            recoveryLabel = null
+                            isBuffering = false
+                        },
+                        onResolutionChanged = { w, h ->
+                            resolutionBadge = formatResolution(w, h)
+                        },
+                        onTimeChanged = { pos, dur ->
+                            positionMs = pos
+                            durationMs = dur
+                        },
+                        onTracksUpdated = { a, s ->
+                            audioTracks = a
+                            subtitleTracks = s
+                        },
+                        onError = { err -> handleEngineError(err) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
 
             ActiveEngine.EXO -> ExoPlayerSurface(
                 okHttpClient = okHttpClient,
@@ -567,13 +606,15 @@ fun PlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(14.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Surface(
                             onClick = {
                                 playbackError = null
+                                lastSpecificError = null
+                                localStreamProxy?.clearLastError()
                                 recoveryLabel = null
                                 hasTriedOtherEngine = false
                                 hasTriedSwFallback = false

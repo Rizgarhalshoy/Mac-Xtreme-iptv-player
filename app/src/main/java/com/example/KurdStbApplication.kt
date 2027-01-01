@@ -40,6 +40,10 @@ class AppContainer(application: Application) {
         StalkerPortalClient(okHttpClient)
     }
 
+    val localStreamProxy: com.example.data.remote.LocalStreamProxy by lazy {
+        com.example.data.remote.LocalStreamProxy(okHttpClient)
+    }
+
     val iptvRepository: IptvRepository by lazy {
         IptvRepository(
             context = application,

@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
             KurdStbApp(
                 viewModel = viewModel,
                 okHttpClient = container.okHttpClient,
+                localStreamProxy = container.localStreamProxy,
             )
         }
     }
@@ -131,6 +132,7 @@ private data class NavItem(
 fun KurdStbApp(
     viewModel: MainViewModel,
     okHttpClient: okhttp3.OkHttpClient,
+    localStreamProxy: com.example.data.remote.LocalStreamProxy,
 ) {
     val context = LocalContext.current
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
@@ -157,6 +159,8 @@ fun KurdStbApp(
     val mediaDetailState by viewModel.mediaDetailState.collectAsStateWithLifecycle()
 
     val liveCategoryId by viewModel.liveCategoryId.collectAsStateWithLifecycle()
+    val liveShowingCategories by viewModel.liveShowingCategories.collectAsStateWithLifecycle()
+    val liveCategoriesGridMode by viewModel.liveCategoriesGridMode.collectAsStateWithLifecycle()
     val liveSearch by viewModel.liveSearch.collectAsStateWithLifecycle()
     val liveGridMode by viewModel.liveGridMode.collectAsStateWithLifecycle()
 
@@ -328,12 +332,16 @@ fun KurdStbApp(
                                                 streams = liveStreams,
                                                 epgPrograms = epgPrograms,
                                                 selectedCategoryId = liveCategoryId,
+                                                showingCategories = liveShowingCategories,
+                                                categoriesGridMode = liveCategoriesGridMode,
                                                 searchQuery = liveSearch,
                                                 gridMode = liveGridMode,
                                                 compactMode = preferences.compactMode,
                                                 unlockedCategoryIds = unlockedCategoryIds,
                                                 parentalEnabled = preferences.parentalEnabled,
                                                 onSelectCategory = viewModel::setLiveCategory,
+                                                onBackToCategories = viewModel::backToLiveCategories,
+                                                onToggleCategoriesGridMode = viewModel::toggleLiveCategoriesGridMode,
                                                 onSearchChange = viewModel::setLiveSearch,
                                                 onToggleGridMode = viewModel::toggleLiveGridMode,
                                                 onPlayChannel = { viewModel.playStreamItem(context, it) },
@@ -443,6 +451,7 @@ fun KurdStbApp(
                         PlayerScreen(
                             request = overlay.request,
                             okHttpClient = okHttpClient,
+                            localStreamProxy = localStreamProxy,
                             bufferProfile = preferences.bufferProfile,
                             defaultAspectRatio = preferences.aspectRatioMode,
                             defaultEngineMode = preferences.playerEngineMode,

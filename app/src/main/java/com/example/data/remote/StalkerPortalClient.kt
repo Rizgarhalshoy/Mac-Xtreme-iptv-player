@@ -47,11 +47,15 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
         val headers = linkedMapOf(
             "User-Agent" to ua,
+            "X-User-Agent" to "Model: MAG254; Link: WiFi",
             "Cookie" to buildCookieHeader(portal),
             "Accept" to "*/*",
         )
         if (!origin.isNullOrBlank()) {
             headers["Referer"] = "$origin/c/"
+        }
+        tokenCache[portal.id]?.takeIf { it.isNotBlank() }?.let { token ->
+            headers["Authorization"] = "Bearer $token"
         }
         return headers
     }
