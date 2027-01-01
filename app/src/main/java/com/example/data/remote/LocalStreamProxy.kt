@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import okhttp3.ConnectionPool
+import okhttp3.CookieJar
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -56,6 +57,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         val useConnectionClose: Boolean,
         val useHttp2: Boolean = false,
         val sendIdentityEncoding: Boolean = true,
+        val useSessionCookies: Boolean = true,
     )
 
     private val streamClient: OkHttpClient = baseClient.newBuilder()
@@ -69,8 +71,22 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         .retryOnConnectionFailure(false)
         .build()
 
+    // Cookieless HTTP/1.1 client for clean fallback attempts when portal cookies trigger 403/520
+    private val cookielessClient: OkHttpClient = baseClient.newBuilder()
+        .cookieJar(CookieJar.NO_COOKIES)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .build()
+
     // Dedicated HTTP/2 + HTTP/1.1 client for Cloudflare-fronted HTTPS portals (fixes some HTTP 520 edge quirks)
     private val h2Client: OkHttpClient = baseClient.newBuilder()
+        .cookieJar(CookieJar.NO_COOKIES)
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(28, TimeUnit.SECONDS)
@@ -278,12 +294,14 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         out: BufferedOutputStream,
     ) {
         if (code !in 200..299) {
-            val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
+            val parsedUrl = finalUrl.toHttpUrlOrNull()
+            val host = parsedUrl?.host.orEmpty()
+            val path = parsedUrl?.encodedPath.orEmpty().take(40)
             val detail = if (code in 520..526) {
                 buildString {
                     append("Cloudflare HTTP $code")
-                    if (host.isNotBlank()) append(" ($host)")
-                    append(" — Origin server error (channel offline, blocked IP/VPN, or server overload)")
+                    if (host.isNotBlank()) append(" ($host$path)")
+                    append(" — Origin server rejected request (channel offline, blocked IP/VPN, or MAC/session rejected)")
                 }
             } else {
                 val snippet = runCatching {
@@ -481,18 +499,18 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         )
 
         return buildList {
-            add(RequestProfile("full", cleanedBase, sendRange = isLikelyVod, useConnectionClose = false))
-            add(RequestProfile("no_auth_xua", noAuthOrXua, sendRange = isLikelyVod, useConnectionClose = false))
+            add(RequestProfile("full", cleanedBase, sendRange = isLikelyVod, useConnectionClose = false, useSessionCookies = true))
+            add(RequestProfile("no_auth_xua", noAuthOrXua, sendRange = isLikelyVod, useConnectionClose = false, useSessionCookies = true))
             if (unencodedCookie != null) {
-                add(RequestProfile("cookie_raw_mac", unencodedCookie, sendRange = false, useConnectionClose = false))
+                add(RequestProfile("cookie_raw_mac", unencodedCookie, sendRange = false, useConnectionClose = false, useSessionCookies = false))
             }
-            add(RequestProfile("cookie_only", cookieOnly, sendRange = false, useConnectionClose = true))
-            add(RequestProfile("ua_only", uaOnly, sendRange = false, useConnectionClose = false))
-            add(RequestProfile("vlc_keepalive", vlcKeepAlive, sendRange = false, useConnectionClose = false))
-            add(RequestProfile("mpv_clean", mpvClean, sendRange = false, useConnectionClose = true))
-            add(RequestProfile("ffmpeg_clean", ffmpegMinimal, sendRange = false, useConnectionClose = true))
-            add(RequestProfile("smarters_clean", smartersMinimal, sendRange = false, useConnectionClose = true))
-            add(RequestProfile("h2_browser", chromeClean, sendRange = false, useConnectionClose = false, useHttp2 = true, sendIdentityEncoding = false))
+            add(RequestProfile("cookie_only", cookieOnly, sendRange = false, useConnectionClose = true, useSessionCookies = false))
+            add(RequestProfile("ua_only", uaOnly, sendRange = false, useConnectionClose = false, useSessionCookies = false))
+            add(RequestProfile("vlc_keepalive", vlcKeepAlive, sendRange = false, useConnectionClose = false, useSessionCookies = false))
+            add(RequestProfile("mpv_clean", mpvClean, sendRange = false, useConnectionClose = true, useSessionCookies = false))
+            add(RequestProfile("ffmpeg_clean", ffmpegMinimal, sendRange = false, useConnectionClose = true, useSessionCookies = false))
+            add(RequestProfile("smarters_clean", smartersMinimal, sendRange = false, useConnectionClose = true, useSessionCookies = false))
+            add(RequestProfile("h2_browser", chromeClean, sendRange = false, useConnectionClose = false, useHttp2 = true, sendIdentityEncoding = false, useSessionCookies = false))
         }
     }
 
@@ -540,9 +558,10 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                         rangeHeader = if (profile.sendRange) rangeHeader else null,
                         method = method,
                         useConnectionClose = profile.useConnectionClose,
-                        dropCookieOnRedirect = profile.label != "full" && profile.label != "cookie_only" && profile.label != "cookie_raw_mac",
+                        dropCookieOnRedirect = !profile.useSessionCookies && profile.label != "cookie_only" && profile.label != "cookie_raw_mac",
                         useHttp2 = profile.useHttp2,
                         sendIdentityEncoding = profile.sendIdentityEncoding,
+                        useSessionCookies = profile.useSessionCookies,
                     )
                     if (resp.isSuccessful) {
                         lastHttpResp?.close()
@@ -609,10 +628,15 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         dropCookieOnRedirect: Boolean = false,
         useHttp2: Boolean = false,
         sendIdentityEncoding: Boolean = true,
+        useSessionCookies: Boolean = true,
     ): Pair<okhttp3.Response, String> {
         var currentUrl = startUrl
         val startHost = startUrl.toHttpUrlOrNull()?.host.orEmpty()
-        val client = if (useHttp2) h2Client else streamClient
+        val client = when {
+            useHttp2 -> h2Client
+            useSessionCookies -> streamClient
+            else -> cookielessClient
+        }
 
         for (hop in 0..8) {
             val reqBuilder = Request.Builder().url(currentUrl)

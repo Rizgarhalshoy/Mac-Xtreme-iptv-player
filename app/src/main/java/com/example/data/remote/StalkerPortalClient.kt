@@ -33,25 +33,62 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
 
     private val tokenCache = mutableMapOf<Long, String>()
     private val endpointCache = mutableMapOf<Long, String>()
+    private val profiledTokens = mutableMapOf<Long, String>()
 
     private fun normalizedMac(mac: String): String =
         PortalUrlHelper.normalizeMacAddress(mac)
 
-    private fun buildCookieHeader(portal: PortalEntity, encodeMac: Boolean = true): String {
+    private fun sha256Upper(value: String): String {
+        val bytes = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02X".format(it) }
+    }
+
+    private fun derivedSn(portal: PortalEntity): String {
+        if (portal.deviceSn.isNotBlank()) return portal.deviceSn.trim()
+        val mac = normalizedMac(portal.macAddress)
+        return sha256Upper("sn:$mac").take(13)
+    }
+
+    private fun derivedDeviceId(portal: PortalEntity): String {
+        if (portal.deviceId.isNotBlank()) return portal.deviceId.trim()
+        val mac = normalizedMac(portal.macAddress)
+        return sha256Upper("dev1:$mac")
+    }
+
+    private fun derivedDeviceId2(portal: PortalEntity): String {
+        val mac = normalizedMac(portal.macAddress)
+        return sha256Upper("dev2:$mac")
+    }
+
+    private fun buildCookieHeader(portal: PortalEntity, encodeMac: Boolean = true, targetUrl: String? = null): String {
         val mac = normalizedMac(portal.macAddress)
         val macValue = if (encodeMac) URLEncoder.encode(mac, "UTF-8") else mac
-        return "mac=$macValue; stb_lang=en; timezone=UTC"
+        val cookies = linkedMapOf(
+            "mac" to macValue,
+            "stb_lang" to "en",
+            "timezone" to "UTC",
+        )
+        val jar = okHttpClient.cookieJar
+        if (jar is StalkerCookieJar && !targetUrl.isNullOrBlank()) {
+            jar.getCookieMapFor(targetUrl).forEach { (k, v) ->
+                if (!cookies.containsKey(k) && v.isNotBlank()) {
+                    cookies[k] = v
+                }
+            }
+        }
+        return cookies.entries.joinToString("; ") { (k, v) -> "$k=$v" }
     }
 
     fun buildStreamHeaders(portal: PortalEntity, userAgent: String): Map<String, String> {
         val ua = userAgent.ifBlank {
             "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
         }
+        val baseUrl = endpointCache[portal.id] ?: PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
         val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
         val headers = linkedMapOf(
             "User-Agent" to ua,
             "X-User-Agent" to "Model: MAG254; Link: WiFi",
-            "Cookie" to buildCookieHeader(portal),
+            "Cookie" to buildCookieHeader(portal, encodeMac = true, targetUrl = baseUrl),
             "Accept" to "*/*",
         )
         if (!origin.isNullOrBlank()) {
@@ -61,6 +98,41 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             headers["Authorization"] = "Bearer $token"
         }
         return headers
+    }
+
+    private suspend fun ensureProfileInitialized(
+        endpoint: String,
+        portal: PortalEntity,
+        token: String,
+        userAgent: String,
+    ) {
+        if (profiledTokens[portal.id] == token) return
+        val macNorm = normalizedMac(portal.macAddress)
+        val macParam = if (macNorm.isNotBlank()) "&mac=${URLEncoder.encode(macNorm, "UTF-8")}" else ""
+        val sn = URLEncoder.encode(derivedSn(portal), "UTF-8")
+        val dev1 = URLEncoder.encode(derivedDeviceId(portal), "UTF-8")
+        val dev2 = URLEncoder.encode(derivedDeviceId2(portal), "UTF-8")
+        val ts = System.currentTimeMillis() / 1000L
+        val ver = URLEncoder.encode(
+            "ImageDescription: 0.2.18-r23-250; ImageDate: Wed Aug 29 10:49:26 EEST 2018; PORTAL version: 5.3.0; API Version: JS API version: 343; STB API version: 146; Player Engine version: 0x58c",
+            "UTF-8",
+        )
+        val profileQuery =
+            "type=stb&action=get_profile&hd=1&ver=$ver&num_banks=2&sn=$sn&stb_type=MAG254" +
+                "&client_type=STB&image_version=218&video_out=hdmi&device_id=$dev1&device_id2=$dev2" +
+                "&signature=&auth_second_step=1&hw_version=1.7-BD-00&not_valid_token=0" +
+                "&timestamp=$ts&api_signature=263$macParam"
+        runCatching {
+            executeRaw(
+                endpoint = endpoint,
+                portal = portal,
+                query = profileQuery,
+                token = token,
+                userAgent = userAgent,
+                includeJsFlag = true,
+            )
+            profiledTokens[portal.id] = token
+        }
     }
 
     private suspend fun executeRaw(
@@ -84,7 +156,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             .header("User-Agent", ua)
             .header("X-User-Agent", "Model: MAG254; Link: WiFi")
             .header("Accept", "*/*")
-            .header("Cookie", buildCookieHeader(portal, encodeMac = encodeMacCookie))
+            .header("Cookie", buildCookieHeader(portal, encodeMac = encodeMacCookie, targetUrl = url))
         if (!origin.isNullOrBlank()) {
             builder.header("Referer", "$origin/c/")
         }
@@ -230,6 +302,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         favoriteSeriesIds: Set<String> = emptySet(),
     ): StalkerSyncResult {
         val (endpoint, token) = handshake(portal, userAgent)
+        ensureProfileInitialized(endpoint, portal, token, userAgent)
         var expiryDate = ""
         var status = "Active"
 
@@ -512,44 +585,50 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         }
 
         suspend fun attemptWithPair(endpoint: String, token: String): String? {
+            ensureProfileInitialized(endpoint, portal, token, userAgent)
             val epOrigin = PortalUrlHelper.extractOrigin(endpoint) ?: origin
-            for (query in queryVariants) {
-                val url = runCatching {
-                    val body = executeRaw(
-                        endpoint = endpoint,
-                        portal = portal,
-                        query = query,
-                        token = token,
-                        userAgent = userAgent,
-                    )
-                    val parsed = parseJsonSafely(body)
-                    val jsObj = parsed.optJSONObject("js")
-                    val rawResult = when {
-                        jsObj != null -> {
-                            listOf("cmd", "url", "stream_url", "link")
-                                .firstNotNullOfOrNull { key -> jsObj.optString(key, "").takeIf { it.isNotBlank() && !it.equals("null", true) } }
-                                .orEmpty()
+            for (useJsFlag in listOf(true, false)) {
+                for (query in queryVariants) {
+                    val url = runCatching {
+                        val body = executeRaw(
+                            endpoint = endpoint,
+                            portal = portal,
+                            query = query,
+                            token = token,
+                            userAgent = userAgent,
+                            includeJsFlag = useJsFlag,
+                        )
+                        val parsed = parseJsonSafely(body)
+                        val jsObj = parsed.optJSONObject("js")
+                        val rawResult = when {
+                            jsObj != null -> {
+                                listOf("cmd", "url", "stream_url", "link")
+                                    .firstNotNullOfOrNull { key -> jsObj.optString(key, "").takeIf { it.isNotBlank() && !it.equals("null", true) } }
+                                    .orEmpty()
+                            }
+                            else -> parsed.optString("js", "").takeIf { !it.equals("null", true) }.orEmpty()
                         }
-                        else -> parsed.optString("js", "").takeIf { !it.equals("null", true) }.orEmpty()
-                    }
-                    val cleaned = PortalUrlHelper.cleanStalkerCmdUrl(rawResult, epOrigin)
-                    if (isPlayableScheme(cleaned)) cleaned else null
-                }.getOrNull()
-                if (!url.isNullOrBlank()) return url
+                        val cleaned = PortalUrlHelper.cleanStalkerCmdUrl(rawResult, epOrigin)
+                        if (isPlayableScheme(cleaned)) cleaned else null
+                    }.getOrNull()
+                    if (!url.isNullOrBlank()) return url
+                }
             }
             return null
         }
 
         if (forceRefresh) {
             tokenCache.remove(portal.id)
+            profiledTokens.remove(portal.id)
         }
 
         val cachedEp = endpointCache[portal.id]
         val cachedTok = tokenCache[portal.id]
         if (!cachedEp.isNullOrBlank() && !cachedTok.isNullOrBlank()) {
             attemptWithPair(cachedEp, cachedTok)?.let { return it }
-            // Cached token may be expired — force a fresh handshake!
+            // Cached token may be expired — force a fresh handshake + get_profile!
             tokenCache.remove(portal.id)
+            profiledTokens.remove(portal.id)
         }
 
         val freshPair = runCatching {

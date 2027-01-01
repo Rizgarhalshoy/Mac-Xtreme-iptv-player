@@ -366,7 +366,18 @@ object StreamPlayerEngine {
                 403 -> "HTTP 403 — Access denied (IP/User-Agent blocked or token expired)"
                 404 -> "HTTP 404 — Channel stream offline or link expired"
                 456, 458 -> "HTTP ${cause.responseCode} — Provider session limit or geo-block"
-                in 520..526 -> "Cloudflare/Origin HTTP ${cause.responseCode} — Server rejected stream request"
+                in 520..526 -> {
+                    val uri = cause.dataSpec.uri
+                    val hostPath = buildString {
+                        uri.host?.let { append(it) }
+                        uri.encodedPath?.take(40)?.let { append(it) }
+                    }
+                    if (hostPath.isNotBlank()) {
+                        "Cloudflare HTTP ${cause.responseCode} ($hostPath) — Origin server rejected request"
+                    } else {
+                        "Cloudflare HTTP ${cause.responseCode} — Origin server rejected request"
+                    }
+                }
                 in 500..599 -> "HTTP ${cause.responseCode} — Server error"
                 else -> "HTTP ${cause.responseCode} — ${error.errorCodeName}"
             }
