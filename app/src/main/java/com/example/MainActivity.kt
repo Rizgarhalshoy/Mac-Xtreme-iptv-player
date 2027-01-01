@@ -57,7 +57,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -74,6 +76,7 @@ import com.example.localization.LocalAppStrings
 import com.example.localization.stringsFor
 import com.example.ui.components.AddEditPortalDialog
 import com.example.ui.components.BulkImportPortalsDialog
+import com.example.ui.components.KurdishSignatureBanner
 import com.example.ui.components.PinDialog
 import com.example.ui.components.QuickStreamDialog
 import com.example.ui.screens.EpgGuideScreen
@@ -92,6 +95,7 @@ import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
+import com.example.ui.theme.ThemeMode
 import com.example.ui.viewmodel.AppOverlayScreen
 import com.example.ui.viewmodel.MainTab
 import com.example.ui.viewmodel.MainViewModel
@@ -115,6 +119,7 @@ class MainActivity : ComponentActivity() {
                 viewModel = viewModel,
                 okHttpClient = container.okHttpClient,
                 localStreamProxy = container.localStreamProxy,
+                stalkerCookieJar = container.stalkerCookieJar,
             )
         }
     }
@@ -133,6 +138,7 @@ fun KurdStbApp(
     viewModel: MainViewModel,
     okHttpClient: okhttp3.OkHttpClient,
     localStreamProxy: com.example.data.remote.LocalStreamProxy,
+    stalkerCookieJar: com.example.data.remote.StalkerCookieJar,
 ) {
     val context = LocalContext.current
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
@@ -191,12 +197,26 @@ fun KurdStbApp(
         uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
 
+    val isDarkTheme = preferences.themeMode == ThemeMode.DARK
+    LaunchedEffect(isDarkTheme) {
+        val activity = context as? ComponentActivity ?: return@LaunchedEffect
+        val style = if (isDarkTheme) {
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        }
+        activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+    }
+
     CompositionLocalProvider(
         LocalAppLanguage provides preferences.language,
         LocalAppStrings provides strings,
         LocalLayoutDirection provides preferences.language.layoutDirection,
     ) {
-        KurdStbTheme(accentTheme = preferences.accentTheme) {
+        KurdStbTheme(
+            accentTheme = preferences.accentTheme,
+            themeMode = preferences.themeMode,
+        ) {
             val navItems = listOf(
                 NavItem(MainTab.HOME, strings.navHome, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
                 NavItem(MainTab.LIVE, strings.navLive, Icons.Rounded.LiveTv, Icons.Outlined.LiveTv, "nav_live"),
@@ -297,7 +317,7 @@ fun KurdStbApp(
                                     .fillMaxHeight(),
                                 contentAlignment = Alignment.TopCenter,
                             ) {
-                                Box(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .widthIn(max = if (useRail) 1600.dp else 680.dp)
@@ -305,7 +325,13 @@ fun KurdStbApp(
                                             if (isTelevision) Modifier.padding(horizontal = 20.dp, vertical = 12.dp) else Modifier
                                         ),
                                 ) {
-                                    Crossfade(targetState = selectedTab, label = "tab_crossfade") { tab ->
+                                    KurdishSignatureBanner()
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    ) {
+                                        Crossfade(targetState = selectedTab, label = "tab_crossfade") { tab ->
                                         when (tab) {
                                             MainTab.HOME -> HomeScreen(
                                                 activePortal = activePortal,
@@ -316,6 +342,8 @@ fun KurdStbApp(
                                                 favorites = favorites,
                                                 watchHistory = watchHistory,
                                                 isSyncing = isSyncing,
+                                                isDarkTheme = isDarkTheme,
+                                                onToggleTheme = viewModel::toggleThemeMode,
                                                 onToggleLanguage = viewModel::toggleLanguage,
                                                 onOpenSettings = viewModel::openSettings,
                                                 onAddPortal = viewModel::openAddPortalDialog,
@@ -390,6 +418,7 @@ fun KurdStbApp(
                                                 onPlayCatchup = { ch, prog -> viewModel.playCatchup(context, ch, prog) },
                                             )
                                         }
+                                        }
                                     }
                                 }
                             }
@@ -415,6 +444,7 @@ fun KurdStbApp(
                         onSwitchPortal = viewModel::switchPortal,
                         onSyncPortal = viewModel::syncPortal,
                         onDeletePortal = viewModel::deletePortal,
+                        onSelectThemeMode = viewModel::setThemeMode,
                         onSelectAccentTheme = viewModel::setAccentTheme,
                         onSelectAspectRatio = viewModel::setAspectRatio,
                         onSelectPlayerEngine = viewModel::setPlayerEngineMode,
@@ -452,6 +482,7 @@ fun KurdStbApp(
                             request = overlay.request,
                             okHttpClient = okHttpClient,
                             localStreamProxy = localStreamProxy,
+                            stalkerCookieJar = stalkerCookieJar,
                             bufferProfile = preferences.bufferProfile,
                             defaultAspectRatio = preferences.aspectRatioMode,
                             defaultEngineMode = preferences.playerEngineMode,
@@ -467,7 +498,7 @@ fun KurdStbApp(
                             onSelectChannel = { ch -> viewModel.playStreamItem(context, ch) },
                             onOpenExternalPlayer = { url, title -> viewModel.launchExternalPlayer(context, url, title) },
                             onRefreshStreamLink = if (activePortal?.type == com.example.data.local.PortalType.STALKER && overlay.request.cmd.isNotBlank()) {
-                                { viewModel.refreshActivePlayerLink(overlay.request) }
+                                { onResult -> viewModel.refreshActivePlayerLink(overlay.request, onResult) }
                             } else null,
                             onEngineModeChanged = viewModel::setPlayerEngineMode,
                             onDecoderModeChanged = viewModel::setDecoderMode,
@@ -525,10 +556,15 @@ fun KurdStbApp(
                     )
                 }
 
+                var cfVerifyPortal by remember { mutableStateOf<com.example.data.local.PortalEntity?>(null) }
+
                 syncError?.let { err ->
                     val isKurdish = preferences.language == com.example.localization.AppLanguage.KURDISH
                     val altUrl = err.alternateSchemeUrl
                     val altSchemeLabel = if (altUrl?.startsWith("https://", true) == true) "HTTPS" else "HTTP"
+                    val showCfCheck = err.rawError.contains("Cloudflare", true) ||
+                        err.friendlyMessage.contains("Cloudflare", true) ||
+                        listOf("403", "520", "521", "522", "523", "524", "525", "526").any { err.rawError.contains(it) }
                     AlertDialog(
                         onDismissRequest = viewModel::dismissSyncError,
                         containerColor = ObsidianSurface,
@@ -564,8 +600,23 @@ fun KurdStbApp(
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                 }
+                                if (showCfCheck) {
+                                    Spacer(Modifier.height(10.dp))
+                                    TextButton(
+                                        onClick = {
+                                            cfVerifyPortal = err.portal
+                                            viewModel.dismissSyncError()
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = if (isKurdish) "پشکنینی Cloudflare بکە" else "Verify Cloudflare",
+                                            color = com.example.ui.theme.OnlineEmerald,
+                                        )
+                                    }
+                                }
                                 if (altUrl != null) {
-                                    Spacer(Modifier.height(12.dp))
+                                    Spacer(Modifier.height(6.dp))
                                     TextButton(
                                         onClick = { viewModel.retryWithAlternateScheme(err.portal, altUrl) },
                                         modifier = Modifier.fillMaxWidth(),
@@ -603,6 +654,20 @@ fun KurdStbApp(
                                 }
                             }
                         },
+                    )
+                }
+
+                cfVerifyPortal?.let { portalToVerify ->
+                    val targetUrl = com.example.data.remote.PortalUrlHelper.normalizeServerUrl(portalToVerify.serverUrl)
+                    com.example.ui.components.CloudflareVerifyDialog(
+                        initialUrl = targetUrl,
+                        cookieJar = stalkerCookieJar,
+                        isKurdish = preferences.language == com.example.localization.AppLanguage.KURDISH,
+                        onVerified = {
+                            cfVerifyPortal = null
+                            viewModel.syncPortal(portalToVerify)
+                        },
+                        onDismiss = { cfVerifyPortal = null },
                     )
                 }
             }

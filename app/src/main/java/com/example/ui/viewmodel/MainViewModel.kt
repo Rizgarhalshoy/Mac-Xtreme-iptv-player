@@ -26,6 +26,7 @@ import com.example.data.repository.IptvRepository
 import com.example.localization.AppLanguage
 import com.example.localization.stringsFor
 import com.example.ui.theme.AccentTheme
+import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,6 +70,7 @@ data class PlaybackRequest(
     val isCatchup: Boolean = false,
     val epgChannelId: String = "",
     val headers: Map<String, String> = emptyMap(),
+    val refreshNonce: Int = 0,
 )
 
 sealed class AppOverlayScreen {
@@ -351,6 +353,15 @@ class MainViewModel(
         setLanguage(next)
     }
 
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { prefsRepo.setThemeMode(mode) }
+    }
+
+    fun toggleThemeMode() {
+        val next = if (preferences.value.themeMode == ThemeMode.DARK) ThemeMode.LIGHT else ThemeMode.DARK
+        setThemeMode(next)
+    }
+
     fun setAccentTheme(theme: AccentTheme) {
         viewModelScope.launch { prefsRepo.setAccentTheme(theme) }
     }
@@ -500,9 +511,15 @@ class MainViewModel(
         }
     }
 
-    fun refreshActivePlayerLink(request: PlaybackRequest) {
-        val portal = activePortal.value ?: return
-        if (portal.type != PortalType.STALKER || request.cmd.isBlank()) return
+    fun refreshActivePlayerLink(
+        request: PlaybackRequest,
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        val portal = activePortal.value
+        if (portal == null || portal.type != PortalType.STALKER || request.cmd.isBlank()) {
+            onComplete(false)
+            return
+        }
         viewModelScope.launch {
             val freshUrl = runCatching {
                 repository.resolvePlayableUrl(
@@ -519,15 +536,20 @@ class MainViewModel(
                         streamUrl = request.streamUrl,
                     ),
                     preferences.value.userAgent,
+                    forceRefresh = true,
                 )
             }.getOrNull()
             if (!freshUrl.isNullOrBlank()) {
                 pushOrReplacePlayer(
                     request.copy(
                         streamUrl = freshUrl,
-                        headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
+                        headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, freshUrl),
+                        refreshNonce = request.refreshNonce + 1,
                     )
                 )
+                onComplete(true)
+            } else {
+                onComplete(false)
             }
         }
     }
@@ -775,7 +797,7 @@ class MainViewModel(
                 initialPositionMs = resumeMs,
                 isLive = item.contentType == ContentType.LIVE,
                 epgChannelId = item.epgChannelId,
-                headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
+                headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, resolvedUrl),
             )
             pushOrReplacePlayer(req)
 

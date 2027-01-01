@@ -31,11 +31,14 @@ import androidx.media3.extractor.ts.TsExtractor
 import com.example.data.local.BufferProfile
 import com.example.data.local.DecoderMode
 import com.example.data.remote.PortalUrlHelper
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 enum class ActiveEngine(val shortLabel: String) {
-    VLC("VLC"),
+    MPV("MPV"),
     EXO("EXO"),
 }
 
@@ -111,7 +114,9 @@ object StreamPlayerEngine {
                 clean.contains("type=m3u_plus") ->
                 StreamFormatHint.MPEG_TS
             pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mkv") || pathOnly.endsWith(".avi") ||
-                pathOnly.endsWith(".mov") || pathOnly.endsWith(".webm") ->
+                pathOnly.endsWith(".mov") || pathOnly.endsWith(".webm") || pathOnly.endsWith(".m4v") ||
+                pathOnly.endsWith(".flv") || pathOnly.endsWith(".wmv") || pathOnly.endsWith(".mpg") ||
+                pathOnly.endsWith(".mpeg") || pathOnly.endsWith(".3gp") || pathOnly.endsWith(".ogv") ->
                 StreamFormatHint.PROGRESSIVE
             isLive -> StreamFormatHint.AUTO
             else -> StreamFormatHint.AUTO
@@ -202,6 +207,7 @@ object StreamPlayerEngine {
             cleaned[k] = v
         }
         cleaned["User-Agent"] = userAgent
+        cleaned["Accept-Encoding"] = "identity"
         if (cleaned.keys.none { it.equals("Accept", ignoreCase = true) }) {
             cleaned["Accept"] = "*/*"
         }
@@ -241,8 +247,8 @@ object StreamPlayerEngine {
 
         val trackSelector = DefaultTrackSelector(context).apply {
             parameters = buildUponParameters()
-                .setMaxVideoSize(4096, 2160)
-                .setMaxVideoFrameRate(60)
+                .setMaxVideoSize(8192, 4320)
+                .setMaxVideoFrameRate(120)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)
                 .setAllowVideoNonSeamlessAdaptiveness(true)
                 .setAllowAudioMixedMimeTypeAdaptiveness(true)
@@ -252,18 +258,49 @@ object StreamPlayerEngine {
                 .build()
         }
 
-        val headers = sanitizeHeaders(baseHeaders, attempt.userAgent)
+        val isLoopback = attempt.url.startsWith("http://127.0.0.1:", ignoreCase = true)
+        val lowerAttempt = attempt.url.lowercase(Locale.US)
+        val isPlayPhpDirect = !isLoopback && (
+            lowerAttempt.contains("/play/live.php") ||
+                lowerAttempt.contains("/play/movie.php") ||
+                lowerAttempt.contains("/play/series.php") ||
+                lowerAttempt.contains("play_token=")
+            )
+        val hasCfClearance = baseHeaders.entries.any {
+            it.key.equals("Cookie", true) && it.value.contains("cf_clearance=", true)
+        }
+        val headers = when {
+            isLoopback -> mapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*")
+            isPlayPhpDirect && hasCfClearance -> sanitizeHeaders(baseHeaders, attempt.userAgent)
+            isPlayPhpDirect -> mapOf("User-Agent" to "VLC/3.0.20 LibVLC/3.0.20", "Accept" to "*/*")
+            else -> sanitizeHeaders(baseHeaders, attempt.userAgent)
+        }
+        val resolvedUa = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: attempt.userAgent
 
         val dataSourceFactory: DataSource.Factory = if (attempt.useLegacyHttpStack) {
             DefaultHttpDataSource.Factory()
-                .setUserAgent(attempt.userAgent)
+                .setUserAgent(resolvedUa)
                 .setDefaultRequestProperties(headers)
                 .setConnectTimeoutMs(12_000)
-                .setReadTimeoutMs(25_000)
+                .setReadTimeoutMs(30_000)
                 .setAllowCrossProtocolRedirects(true)
         } else {
-            OkHttpDataSource.Factory(okHttpClient)
-                .setUserAgent(attempt.userAgent)
+            val exoHttpClient = okHttpClient.newBuilder()
+                .protocols(
+                    if (hasCfClearance && attempt.url.startsWith("https://", true)) {
+                        listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)
+                    } else {
+                        listOf(Protocol.HTTP_1_1)
+                    }
+                )
+                .connectionPool(
+                    if (hasCfClearance) ConnectionPool(4, 30, TimeUnit.SECONDS)
+                    else ConnectionPool(0, 1, TimeUnit.SECONDS)
+                )
+                .retryOnConnectionFailure(true)
+                .build()
+            OkHttpDataSource.Factory(exoHttpClient)
+                .setUserAgent(resolvedUa)
                 .setDefaultRequestProperties(headers)
         }
 
@@ -349,7 +386,20 @@ object StreamPlayerEngine {
                 401 -> "HTTP 401 — Unauthorized (check account or MAC)"
                 403 -> "HTTP 403 — Access denied (IP/User-Agent blocked or token expired)"
                 404 -> "HTTP 404 — Channel stream offline or link expired"
+                429 -> "HTTP 429 — Server rate-limited requests (wait a few seconds and tap Retry)"
                 456, 458 -> "HTTP ${cause.responseCode} — Provider session limit or geo-block"
+                in 520..526 -> {
+                    val uri = cause.dataSpec.uri
+                    val hostPath = buildString {
+                        uri.host?.let { append(it) }
+                        uri.encodedPath?.take(40)?.let { append(it) }
+                    }
+                    if (hostPath.isNotBlank()) {
+                        "Cloudflare HTTP ${cause.responseCode} ($hostPath) — Origin server rejected request"
+                    } else {
+                        "Cloudflare HTTP ${cause.responseCode} — Origin server rejected request"
+                    }
+                }
                 in 500..599 -> "HTTP ${cause.responseCode} — Server error"
                 else -> "HTTP ${cause.responseCode} — ${error.errorCodeName}"
             }
@@ -366,7 +416,7 @@ object StreamPlayerEngine {
                 "Unsupported stream format — switched engines"
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODING_FAILED ->
-                "Codec not supported by hardware — try SW decoder or VLC Engine"
+                "Codec not supported by hardware — try SW decoder or mpv Engine"
             else -> {
                 val rootMsg = cause?.message?.takeIf { it.isNotBlank() }
                 if (rootMsg != null) "${error.errorCodeName}: $rootMsg" else error.errorCodeName

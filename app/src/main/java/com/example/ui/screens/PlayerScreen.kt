@@ -51,6 +51,8 @@ import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -99,10 +101,10 @@ import com.example.ui.components.StreamLogoCard
 import com.example.ui.player.ActiveEngine
 import com.example.ui.player.ExoPlayerController
 import com.example.ui.player.ExoPlayerSurface
+import com.example.ui.player.MpvPlayerController
+import com.example.ui.player.MpvPlayerSurface
 import com.example.ui.player.PlayerTrackOption
 import com.example.ui.player.StreamPlayerEngine
-import com.example.ui.player.VlcPlayerController
-import com.example.ui.player.VlcPlayerSurface
 import com.example.ui.theme.CatchupTeal
 import com.example.ui.theme.ErrorRose
 import com.example.ui.theme.MonoFamily
@@ -115,6 +117,9 @@ import com.example.ui.theme.RatingAmber
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.data.remote.LocalStreamProxy
+import com.example.data.remote.PortalUrlHelper
+import com.example.data.remote.StalkerCookieJar
+import com.example.ui.components.CloudflareVerifyDialog
 import com.example.ui.viewmodel.PlaybackRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -127,6 +132,7 @@ fun PlayerScreen(
     request: PlaybackRequest,
     okHttpClient: OkHttpClient,
     localStreamProxy: LocalStreamProxy? = null,
+    stalkerCookieJar: StalkerCookieJar? = null,
     bufferProfile: BufferProfile,
     defaultAspectRatio: AspectRatioMode,
     defaultEngineMode: PlayerEngineMode = PlayerEngineMode.AUTO,
@@ -141,7 +147,7 @@ fun PlayerScreen(
     onZapChannel: (delta: Int) -> Unit,
     onSelectChannel: (StreamItemEntity) -> Unit,
     onOpenExternalPlayer: (url: String, title: String) -> Unit,
-    onRefreshStreamLink: (() -> Unit)? = null,
+    onRefreshStreamLink: (((Boolean) -> Unit) -> Unit)? = null,
     onEngineModeChanged: (PlayerEngineMode) -> Unit = {},
     onDecoderModeChanged: (DecoderMode) -> Unit = {},
     onUseTextureViewChanged: (Boolean) -> Unit = {},
@@ -172,22 +178,17 @@ fun PlayerScreen(
 
     val initialEngine = remember(request.streamUrl, request.headers, engineMode) {
         when (engineMode) {
-            PlayerEngineMode.VLC -> ActiveEngine.VLC
+            PlayerEngineMode.MPV -> ActiveEngine.MPV
             PlayerEngineMode.EXO -> ActiveEngine.EXO
-            PlayerEngineMode.AUTO -> {
-                when {
-                    StreamPlayerEngine.isVlcOnlyFormat(request.streamUrl) -> ActiveEngine.VLC
-                    StreamPlayerEngine.requiresCookieHeader(request.headers) -> ActiveEngine.EXO
-                    else -> ActiveEngine.VLC
-                }
-            }
+            PlayerEngineMode.AUTO -> ActiveEngine.MPV
         }
     }
 
     var activeEngine by remember(request.streamUrl, engineMode) { mutableStateOf(initialEngine) }
     var hasTriedOtherEngine by remember(request.streamUrl, engineMode) { mutableStateOf(false) }
     var hasTriedSwFallback by remember(request.streamUrl, engineMode) { mutableStateOf(false) }
-    var hasRenderedVideoFrame by remember(request.streamUrl, activeEngine, activeDecoder, reloadNonce) {
+    val effectiveReloadKey = reloadNonce + request.refreshNonce
+    var hasRenderedVideoFrame by remember(request.streamUrl, activeEngine, activeDecoder, effectiveReloadKey) {
         mutableStateOf(false)
     }
 
@@ -198,31 +199,55 @@ fun PlayerScreen(
             isLive = request.isLive,
         )
     }
-    var attemptIndex by remember(request.streamUrl, activeEngine) { mutableIntStateOf(0) }
-    var recoveryLabel by remember(request.streamUrl) { mutableStateOf<String?>(null) }
+    var attemptIndex by remember(request.streamUrl, activeEngine, request.refreshNonce) { mutableIntStateOf(0) }
+    var recoveryLabel by remember(request.streamUrl, request.refreshNonce) { mutableStateOf<String?>(null) }
     var resolutionBadge by remember(request.streamUrl) { mutableStateOf<String?>(null) }
+    var videoWidth by remember(request.streamUrl) { mutableIntStateOf(0) }
+    var videoHeight by remember(request.streamUrl) { mutableIntStateOf(0) }
+    var videoFps by remember(request.streamUrl) { mutableIntStateOf(0) }
     var behindLiveRetries by remember(request.streamUrl) { mutableIntStateOf(0) }
+    var hasAutoRefreshedStalkerLink by remember(request.streamItemId) { mutableStateOf(false) }
+    var showCloudflareVerify by remember { mutableStateOf(false) }
 
     val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
     val activeStreamUrl = currentAttempt.url
-    var vlcPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce) {
-        mutableStateOf<String?>(if (localStreamProxy == null) currentAttempt.url else null)
+    var bypassProxyForMpv by remember(request.streamUrl, effectiveReloadKey) { mutableStateOf(false) }
+    var bypassProxyForExo by remember(request.streamUrl, effectiveReloadKey) { mutableStateOf(false) }
+    var mpvPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, bypassProxyForMpv) {
+        mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForMpv) currentAttempt.url else null)
     }
-    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine) {
-        if (activeEngine != ActiveEngine.VLC) return@LaunchedEffect
+    var exoPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, bypassProxyForExo) {
+        mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForExo) currentAttempt.url else null)
+    }
+    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, activeEngine, bypassProxyForMpv, bypassProxyForExo) {
         val proxy = localStreamProxy
-        if (proxy == null) {
-            vlcPlayableUrl = currentAttempt.url
-            return@LaunchedEffect
-        }
         val headers = StreamPlayerEngine.sanitizeHeaders(request.headers, currentAttempt.userAgent)
-        vlcPlayableUrl = withContext(Dispatchers.IO) {
-            proxy.register(currentAttempt.url, headers)
+        when (activeEngine) {
+            ActiveEngine.MPV -> {
+                if (proxy == null || bypassProxyForMpv) {
+                    mpvPlayableUrl = currentAttempt.url
+                } else {
+                    mpvPlayableUrl = withContext(Dispatchers.IO) {
+                        proxy.register(currentAttempt.url, headers)
+                    }
+                }
+            }
+            ActiveEngine.EXO -> {
+                val isHttp = currentAttempt.url.startsWith("http://", true) ||
+                    currentAttempt.url.startsWith("https://", true)
+                if (proxy == null || bypassProxyForExo || !isHttp) {
+                    exoPlayableUrl = currentAttempt.url
+                } else {
+                    exoPlayableUrl = withContext(Dispatchers.IO) {
+                        proxy.register(currentAttempt.url, headers)
+                    }
+                }
+            }
         }
     }
     var lastSpecificError by remember(request.streamUrl) { mutableStateOf<String?>(null) }
 
-    var vlcController by remember { mutableStateOf<VlcPlayerController?>(null) }
+    var mpvController by remember { mutableStateOf<MpvPlayerController?>(null) }
     var exoController by remember { mutableStateOf<ExoPlayerController?>(null) }
 
     val playerFocusRequester = remember { FocusRequester() }
@@ -247,18 +272,22 @@ fun PlayerScreen(
         }
     }
 
-    fun formatResolution(w: Int, h: Int): String? = when {
-        w >= 3800 || h >= 2100 -> "4K UHD"
-        w >= 2500 || h >= 1400 -> "2K"
-        w >= 1900 || h >= 1000 -> "FHD"
-        w >= 1200 || h >= 700 -> "HD"
-        h > 0 -> "${h}p"
-        else -> null
+    fun formatResolution(w: Int, h: Int, fps: Int = 0): String? {
+        val res = when {
+            w >= 7600 || h >= 4200 -> "8K"
+            w >= 3800 || h >= 2100 -> "4K UHD"
+            w >= 2500 || h >= 1400 -> "2K"
+            w >= 1900 || h >= 1000 -> "FHD"
+            w >= 1200 || h >= 700 -> "HD"
+            h > 0 -> "${h}p"
+            else -> return null
+        }
+        return if (fps >= 45) "$res • ${fps}fps" else res
     }
 
     fun togglePlayPause() {
         when (activeEngine) {
-            ActiveEngine.VLC -> vlcController?.togglePlayPause()
+            ActiveEngine.MPV -> mpvController?.togglePlayPause()
             ActiveEngine.EXO -> exoController?.togglePlayPause()
         }
     }
@@ -268,14 +297,18 @@ fun PlayerScreen(
             if (durationMs > 0L) it.coerceAtMost(durationMs) else it
         }
         when (activeEngine) {
-            ActiveEngine.VLC -> vlcController?.seekTo(safeTarget)
+            ActiveEngine.MPV -> mpvController?.seekTo(safeTarget)
             ActiveEngine.EXO -> exoController?.seekTo(safeTarget)
         }
     }
 
     fun switchToOtherEngine(reasonLabel: String) {
-        val nextEngine = if (activeEngine == ActiveEngine.VLC) ActiveEngine.EXO else ActiveEngine.VLC
+        val nextEngine = if (activeEngine == ActiveEngine.MPV) ActiveEngine.EXO else ActiveEngine.MPV
         hasTriedOtherEngine = true
+        localStreamProxy?.clearLastError()
+        bypassProxyForMpv = false
+        bypassProxyForExo = false
+        activeDecoder = defaultDecoderMode
         playbackError = null
         isBuffering = true
         hasRenderedVideoFrame = false
@@ -287,7 +320,9 @@ fun PlayerScreen(
     }
 
     fun handleEngineError(errorMessage: String) {
-        val proxyErr = localStreamProxy?.lastUpstreamError
+        val isProxied = (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv) ||
+            (activeEngine == ActiveEngine.EXO && !bypassProxyForExo)
+        val proxyErr = if (isProxied) localStreamProxy?.lastUpstreamError else null
         val detailedMessage = when {
             !proxyErr.isNullOrBlank() -> proxyErr
             !errorMessage.contains("could not open or decode", ignoreCase = true) -> errorMessage
@@ -298,12 +333,73 @@ fun PlayerScreen(
             lastSpecificError = detailedMessage
         }
 
-        val nextIdx = attemptIndex + 1
-        // On Stalker one-time token URLs, don't waste 5 retries burning a dead link — switch engine fast!
+        // Stop immediately on HTTP 429 so we never spam a rate-limiting server or trigger an IP ban
+        if (detailedMessage.contains("HTTP 429", ignoreCase = true)) {
+            isBuffering = false
+            recoveryLabel = null
+            playbackError = detailedMessage
+            return
+        }
+
+        // If the local proxy hit SocketException / Connection reset / EOF / Cloudflare 520-526, try engine directly!
+        val isResetOrProxyFailure = detailedMessage.contains("Connection reset", ignoreCase = true) ||
+            detailedMessage.contains("SocketException", ignoreCase = true) ||
+            detailedMessage.contains("EOFException", ignoreCase = true) ||
+            detailedMessage.contains("Unexpected end of stream", ignoreCase = true) ||
+            detailedMessage.contains("Cloudflare", ignoreCase = true) ||
+            listOf("520", "521", "522", "523", "524", "525", "526").any { detailedMessage.contains(it) }
+        if (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv && localStreamProxy != null && isResetOrProxyFailure) {
+            localStreamProxy.clearLastError()
+            bypassProxyForMpv = true
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = "Direct mpv"
+            return
+        }
+        if (activeEngine == ActiveEngine.EXO && !bypassProxyForExo && localStreamProxy != null && isResetOrProxyFailure) {
+            localStreamProxy.clearLastError()
+            bypassProxyForExo = true
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = "Direct Exo"
+            return
+        }
+
+        // Auto-refresh stale Stalker play_token/create_link once on HTTP 520-526 / 403 / 401 / 456 / 458
+        val isServerOrTokenError = listOf("520", "521", "522", "523", "524", "525", "526", "403", "401", "456", "458", "token")
+            .any { detailedMessage.contains(it, ignoreCase = true) }
         val isTokenizedStalker = request.cmd.isNotBlank() && StreamPlayerEngine.requiresCookieHeader(request.headers)
+        if (isTokenizedStalker && isServerOrTokenError && !hasAutoRefreshedStalkerLink && onRefreshStreamLink != null) {
+            hasAutoRefreshedStalkerLink = true
+            localStreamProxy?.clearLastError()
+            bypassProxyForMpv = false
+            bypassProxyForExo = false
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = "Refreshing token..."
+            onRefreshStreamLink.invoke { succeeded ->
+                if (!succeeded) {
+                    if (engineMode == PlayerEngineMode.AUTO && !hasTriedOtherEngine) {
+                        val targetName = if (activeEngine == ActiveEngine.MPV) "ExoPlayer Pro" else "mpv HEVC"
+                        switchToOtherEngine("→ $targetName")
+                    } else {
+                        isBuffering = false
+                        recoveryLabel = null
+                        playbackError = detailedMessage
+                    }
+                }
+            }
+            return
+        }
+
+        val nextIdx = attemptIndex + 1
+        // On Stalker one-time token URLs, don't waste retries burning a dead link — switch engine fast!
         if (!isTokenizedStalker && nextIdx < recoveryAttempts.size) {
             val nextAttempt = recoveryAttempts[nextIdx]
-            if (activeEngine == ActiveEngine.VLC && nextAttempt.useLegacyHttpStack && nextIdx + 1 < recoveryAttempts.size) {
+            if (activeEngine == ActiveEngine.MPV && nextAttempt.useLegacyHttpStack && nextIdx + 1 < recoveryAttempts.size) {
                 attemptIndex = nextIdx + 1
                 recoveryLabel = recoveryAttempts[nextIdx + 1].label.ifBlank { "Retry" }
             } else {
@@ -317,7 +413,7 @@ fun PlayerScreen(
         }
         // Automatically escalate to the OTHER built-in engine in AUTO mode!
         if (engineMode == PlayerEngineMode.AUTO && !hasTriedOtherEngine) {
-            val targetName = if (activeEngine == ActiveEngine.VLC) "ExoPlayer Pro" else "LibVLC Engine"
+            val targetName = if (activeEngine == ActiveEngine.MPV) "ExoPlayer Pro" else "mpv HEVC"
             switchToOtherEngine("→ $targetName")
             return
         }
@@ -326,10 +422,10 @@ fun PlayerScreen(
         playbackError = detailedMessage
     }
 
-    // Black-Screen Watchdog: if no video frame renders within 8s, auto-switch SW decoder -> other engine!
-    LaunchedEffect(request.streamUrl, activeEngine, activeDecoder, attemptIndex, reloadNonce, hasRenderedVideoFrame) {
+    // Black-Screen Watchdog: if no video frame renders within 11s, auto-switch SW decoder -> other engine!
+    LaunchedEffect(request.streamUrl, activeEngine, activeDecoder, attemptIndex, effectiveReloadKey, hasRenderedVideoFrame) {
         if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
-        delay(8_500L)
+        delay(11_000L)
         if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
         when {
             !hasTriedSwFallback && activeDecoder != DecoderMode.SW -> {
@@ -339,7 +435,7 @@ fun PlayerScreen(
                 activeDecoder = DecoderMode.SW
             }
             engineMode == PlayerEngineMode.AUTO && !hasTriedOtherEngine -> {
-                val targetName = if (activeEngine == ActiveEngine.VLC) "ExoPlayer Pro" else "LibVLC Engine"
+                val targetName = if (activeEngine == ActiveEngine.MPV) "ExoPlayer Pro" else "mpv HEVC"
                 switchToOtherEngine("Black screen fix → $targetName")
             }
         }
@@ -385,12 +481,12 @@ fun PlayerScreen(
                         true
                     }
                     Key.MediaPlay -> {
-                        if (activeEngine == ActiveEngine.VLC) vlcController?.play() else exoController?.play()
+                        if (activeEngine == ActiveEngine.MPV) mpvController?.play() else exoController?.play()
                         controlsVisible = true
                         true
                     }
                     Key.MediaPause -> {
-                        if (activeEngine == ActiveEngine.VLC) vlcController?.pause() else exoController?.pause()
+                        if (activeEngine == ActiveEngine.MPV) mpvController?.pause() else exoController?.pause()
                         controlsVisible = true
                         true
                     }
@@ -469,13 +565,13 @@ fun PlayerScreen(
                 }
             },
     ) {
-        // Active Universal Video Engine (Built-in LibVLC OR Media3 ExoPlayer with TextureView)
+        // Active Universal Video Engine (Built-in mpv-android HEVC/H.265 OR Media3 ExoPlayer)
         when (activeEngine) {
-            ActiveEngine.VLC -> {
-                val resolvedVlcUrl = vlcPlayableUrl
-                if (resolvedVlcUrl != null) {
-                    VlcPlayerSurface(
-                        url = resolvedVlcUrl,
+            ActiveEngine.MPV -> {
+                val resolvedMpvUrl = mpvPlayableUrl
+                if (resolvedMpvUrl != null) {
+                    MpvPlayerSurface(
+                        url = resolvedMpvUrl,
                         headers = request.headers,
                         userAgentOverride = currentAttempt.userAgent,
                         bufferProfile = bufferProfile,
@@ -484,8 +580,8 @@ fun PlayerScreen(
                         useTextureView = useTextureView,
                         isLive = request.isLive,
                         initialPositionMs = request.initialPositionMs,
-                        reloadKey = reloadNonce,
-                        onControllerReady = { vlcController = it },
+                        reloadKey = effectiveReloadKey,
+                        onControllerReady = { mpvController = it },
                         onIsPlayingChanged = { isPlaying = it },
                         onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
                         onVideoFrameReady = {
@@ -495,7 +591,16 @@ fun PlayerScreen(
                             isBuffering = false
                         },
                         onResolutionChanged = { w, h ->
-                            resolutionBadge = formatResolution(w, h)
+                            videoWidth = w
+                            videoHeight = h
+                            resolutionBadge = formatResolution(w, h, videoFps)
+                        },
+                        onFpsChanged = { fps ->
+                            val rounded = kotlin.math.round(fps).toInt()
+                            if (rounded > 0) {
+                                videoFps = rounded
+                                resolutionBadge = formatResolution(videoWidth, videoHeight, rounded)
+                            }
                         },
                         onTimeChanged = { pos, dur ->
                             positionMs = pos
@@ -511,51 +616,68 @@ fun PlayerScreen(
                 }
             }
 
-            ActiveEngine.EXO -> ExoPlayerSurface(
-                okHttpClient = okHttpClient,
-                bufferProfile = bufferProfile,
-                decoderMode = activeDecoder,
-                aspectRatioMode = aspectMode,
-                useTextureView = useTextureView,
-                attempt = currentAttempt,
-                baseHeaders = request.headers,
-                initialPositionMs = request.initialPositionMs,
-                isLive = request.isLive,
-                reloadKey = reloadNonce,
-                onControllerReady = { exoController = it },
-                onIsPlayingChanged = { isPlaying = it },
-                onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
-                onVideoFrameReady = {
-                    hasRenderedVideoFrame = true
-                    playbackError = null
-                    recoveryLabel = null
-                    behindLiveRetries = 0
-                    isBuffering = false
-                },
-                onResolutionChanged = { w, h ->
-                    resolutionBadge = formatResolution(w, h)
-                },
-                onTimeChanged = { pos, dur ->
-                    positionMs = pos
-                    durationMs = dur
-                },
-                onTracksUpdated = { a, s ->
-                    audioTracks = a
-                    subtitleTracks = s
-                },
-                onBehindLiveWindow = {
-                    if (behindLiveRetries < 3) {
-                        behindLiveRetries++
-                        playbackError = null
-                        isBuffering = true
-                        true
-                    } else {
-                        false
+            ActiveEngine.EXO -> {
+                val resolvedExoUrl = exoPlayableUrl
+                if (resolvedExoUrl != null) {
+                    val proxiedAttempt = remember(currentAttempt, resolvedExoUrl) {
+                        currentAttempt.copy(url = resolvedExoUrl)
                     }
-                },
-                onError = { err -> handleEngineError(StreamPlayerEngine.describePlaybackError(err)) },
-                modifier = Modifier.fillMaxSize(),
-            )
+                    ExoPlayerSurface(
+                        okHttpClient = okHttpClient,
+                        bufferProfile = bufferProfile,
+                        decoderMode = activeDecoder,
+                        aspectRatioMode = aspectMode,
+                        useTextureView = useTextureView,
+                        attempt = proxiedAttempt,
+                        baseHeaders = request.headers,
+                        initialPositionMs = request.initialPositionMs,
+                        isLive = request.isLive,
+                        reloadKey = effectiveReloadKey,
+                        onControllerReady = { exoController = it },
+                        onIsPlayingChanged = { isPlaying = it },
+                        onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
+                        onVideoFrameReady = {
+                            hasRenderedVideoFrame = true
+                            playbackError = null
+                            recoveryLabel = null
+                            behindLiveRetries = 0
+                            isBuffering = false
+                        },
+                        onResolutionChanged = { w, h ->
+                            videoWidth = w
+                            videoHeight = h
+                            resolutionBadge = formatResolution(w, h, videoFps)
+                        },
+                        onFpsChanged = { fps ->
+                            val rounded = kotlin.math.round(fps).toInt()
+                            if (rounded > 0) {
+                                videoFps = rounded
+                                resolutionBadge = formatResolution(videoWidth, videoHeight, rounded)
+                            }
+                        },
+                        onTimeChanged = { pos, dur ->
+                            positionMs = pos
+                            durationMs = dur
+                        },
+                        onTracksUpdated = { a, s ->
+                            audioTracks = a
+                            subtitleTracks = s
+                        },
+                        onBehindLiveWindow = {
+                            if (behindLiveRetries < 3) {
+                                behindLiveRetries++
+                                playbackError = null
+                                isBuffering = true
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        onError = { err -> handleEngineError(StreamPlayerEngine.describePlaybackError(err)) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
         }
 
         // Buffering Indicator with live Engine + Auto-Recovery status
@@ -610,6 +732,36 @@ fun PlayerScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        val errText = playbackError.orEmpty()
+                        val showCfVerifyBtn = stalkerCookieJar != null && (
+                            localStreamProxy?.lastHitCloudflare == true ||
+                                errText.contains("Cloudflare", true) ||
+                                listOf("520", "521", "522", "523", "524", "525", "526", "403").any { errText.contains(it) }
+                            )
+                        if (showCfVerifyBtn) {
+                            Surface(
+                                onClick = { showCloudflareVerify = true },
+                                shape = RoundedCornerShape(12.dp),
+                                color = OnlineEmerald.copy(alpha = 0.2f),
+                                border = BorderStroke(1.dp, OnlineEmerald.copy(alpha = 0.7f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("player_verify_cloudflare_button"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = OnlineEmerald, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = if (strings.back == "گەڕانەوە") "پشکنینی Cloudflare" else "Verify Cloudflare",
+                                        color = OnlineEmerald,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
                         Surface(
                             onClick = {
                                 playbackError = null
@@ -618,12 +770,27 @@ fun PlayerScreen(
                                 recoveryLabel = null
                                 hasTriedOtherEngine = false
                                 hasTriedSwFallback = false
+                                hasAutoRefreshedStalkerLink = false
+                                bypassProxyForMpv = false
+                                bypassProxyForExo = false
                                 attemptIndex = 0
-                                reloadNonce++
-                                onRefreshStreamLink?.invoke()
+                                if (onRefreshStreamLink != null) {
+                                    isBuffering = true
+                                    recoveryLabel = "Refreshing token..."
+                                    onRefreshStreamLink.invoke { succeeded ->
+                                        if (!succeeded) {
+                                            recoveryLabel = null
+                                            reloadNonce++
+                                        }
+                                    }
+                                } else {
+                                    isBuffering = true
+                                    reloadNonce++
+                                }
                             },
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -634,7 +801,7 @@ fun PlayerScreen(
                                 Text(strings.retry, color = MaterialTheme.colorScheme.onPrimary)
                             }
                         }
-                        val altEngineLabel = if (activeEngine == ActiveEngine.VLC) "ExoPlayer" else "VLC Engine"
+                        val altEngineLabel = if (activeEngine == ActiveEngine.MPV) "ExoPlayer" else "mpv Engine"
                         Surface(
                             onClick = { switchToOtherEngine(altEngineLabel) },
                             shape = RoundedCornerShape(12.dp),
@@ -648,6 +815,40 @@ fun PlayerScreen(
                             ) {
                                 Icon(Icons.Rounded.SwapHoriz, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                                 Text(altEngineLabel, color = TextPrimary)
+                            }
+                        }
+                        val altFormatIdx = remember(recoveryAttempts, attemptIndex) {
+                            recoveryAttempts.indexOfFirst {
+                                it.url != currentAttempt.url &&
+                                    (it.label.contains("HLS", true) || it.label.contains("MPEG-TS", true))
+                            }
+                        }
+                        if (request.isLive && altFormatIdx >= 0 && altFormatIdx != attemptIndex) {
+                            val altFormatLabel = if (currentAttempt.url.contains("m3u8", true)) "Try TS" else "Try HLS"
+                            Surface(
+                                onClick = {
+                                    playbackError = null
+                                    lastSpecificError = null
+                                    localStreamProxy?.clearLastError()
+                                    bypassProxyForMpv = false
+                                    bypassProxyForExo = false
+                                    isBuffering = true
+                                    attemptIndex = altFormatIdx
+                                    recoveryLabel = altFormatLabel
+                                    reloadNonce++
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = ObsidianSurfaceElevated,
+                                border = BorderStroke(1.dp, ObsidianBorder),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Tv, contentDescription = null, tint = CatchupTeal, modifier = Modifier.size(18.dp))
+                                    Text(altFormatLabel, color = TextPrimary)
+                                }
                             }
                         }
                         if (activeDecoder != DecoderMode.SW) {
@@ -754,10 +955,11 @@ fun PlayerScreen(
                                 contentColor = OnlineEmerald,
                             )
                             resolutionBadge?.let { resLabel ->
+                                val isUltra = resLabel.startsWith("4K") || resLabel.startsWith("8K")
                                 QualityBadge(
                                     label = resLabel,
-                                    containerColor = if (resLabel == "4K UHD") RatingAmber.copy(alpha = 0.24f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                                    contentColor = if (resLabel == "4K UHD") RatingAmber else MaterialTheme.colorScheme.primary,
+                                    containerColor = if (isUltra) RatingAmber.copy(alpha = 0.24f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                                    contentColor = if (isUltra) RatingAmber else MaterialTheme.colorScheme.primary,
                                 )
                             }
                         }
@@ -903,12 +1105,12 @@ fun PlayerScreen(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            // Engine Switcher (AUTO -> VLC -> EXO)
+                            // Engine Switcher (AUTO -> MPV -> EXO)
                             PlayerControlPill(
                                 icon = Icons.Rounded.SwapHoriz,
                                 label = when (engineMode) {
                                     PlayerEngineMode.AUTO -> "AUTO:${activeEngine.shortLabel}"
-                                    PlayerEngineMode.VLC -> "VLC"
+                                    PlayerEngineMode.MPV -> "MPV"
                                     PlayerEngineMode.EXO -> "EXO"
                                 },
                                 accentBorder = true,
@@ -922,7 +1124,7 @@ fun PlayerScreen(
                                     isBuffering = true
                                     hasRenderedVideoFrame = false
                                     activeEngine = when (next) {
-                                        PlayerEngineMode.VLC -> ActiveEngine.VLC
+                                        PlayerEngineMode.MPV -> ActiveEngine.MPV
                                         PlayerEngineMode.EXO -> ActiveEngine.EXO
                                         PlayerEngineMode.AUTO -> initialEngine
                                     }
@@ -1078,7 +1280,7 @@ fun PlayerScreen(
             }
         }
 
-        // Unified Audio / Subtitle Track Selector Panel (works on BOTH LibVLC and ExoPlayer!)
+        // Unified Audio / Subtitle Track Selector Panel (works on BOTH mpv-android and ExoPlayer!)
         if (showTracksPanel) {
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -1099,8 +1301,8 @@ fun PlayerScreen(
                         audioTracks.forEach { option ->
                             Surface(
                                 onClick = {
-                                    if (activeEngine == ActiveEngine.VLC) {
-                                        vlcController?.selectAudioTrack(option.id)
+                                    if (activeEngine == ActiveEngine.MPV) {
+                                        mpvController?.selectAudioTrack(option.id)
                                     } else {
                                         exoController?.selectAudioTrack(option)
                                     }
@@ -1125,8 +1327,8 @@ fun PlayerScreen(
                     Text(strings.subtitleTracks, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     Surface(
                         onClick = {
-                            if (activeEngine == ActiveEngine.VLC) {
-                                vlcController?.disableSubtitles()
+                            if (activeEngine == ActiveEngine.MPV) {
+                                mpvController?.disableSubtitles()
                             } else {
                                 exoController?.disableSubtitles()
                             }
@@ -1147,8 +1349,8 @@ fun PlayerScreen(
                     subtitleTracks.forEach { option ->
                         Surface(
                             onClick = {
-                                if (activeEngine == ActiveEngine.VLC) {
-                                    vlcController?.selectSubtitleTrack(option.id)
+                                if (activeEngine == ActiveEngine.MPV) {
+                                    mpvController?.selectSubtitleTrack(option.id)
                                 } else {
                                     exoController?.selectSubtitleTrack(option)
                                 }
@@ -1169,6 +1371,41 @@ fun PlayerScreen(
                     }
                 }
             }
+        }
+
+        if (showCloudflareVerify && stalkerCookieJar != null) {
+            val streamOrigin = PortalUrlHelper.extractOrigin(activeStreamUrl)
+            val portalVerifyUrl = if (!streamOrigin.isNullOrBlank()) "$streamOrigin/c/" else activeStreamUrl
+            CloudflareVerifyDialog(
+                initialUrl = portalVerifyUrl,
+                alternateStreamUrl = activeStreamUrl,
+                cookieJar = stalkerCookieJar,
+                isKurdish = strings.back == "گەڕانەوە",
+                onVerified = {
+                    showCloudflareVerify = false
+                    playbackError = null
+                    lastSpecificError = null
+                    localStreamProxy?.clearLastError()
+                    hasTriedOtherEngine = false
+                    hasTriedSwFallback = false
+                    hasAutoRefreshedStalkerLink = false
+                    bypassProxyForMpv = false
+                    bypassProxyForExo = false
+                    attemptIndex = 0
+                    isBuffering = true
+                    recoveryLabel = "Cloudflare verified"
+                    if (onRefreshStreamLink != null) {
+                        onRefreshStreamLink.invoke { succeeded ->
+                            if (!succeeded) {
+                                reloadNonce++
+                            }
+                        }
+                    } else {
+                        reloadNonce++
+                    }
+                },
+                onDismiss = { showCloudflareVerify = false },
+            )
         }
     }
 }
