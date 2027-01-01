@@ -495,8 +495,8 @@ fun PortalsSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val engines = listOf(
-                            PlayerEngineMode.AUTO to if (isKurdish) "خۆکار (دوانە)" else "Auto (Dual)",
-                            PlayerEngineMode.VLC to if (isKurdish) "VLC بەهێز" else "LibVLC Universal",
+                            PlayerEngineMode.AUTO to if (isKurdish) "خۆکار (MPV + EXO)" else "Auto (MPV + EXO)",
+                            PlayerEngineMode.MPV to if (isKurdish) "mpv HEVC/H.265" else "mpv-android HEVC/H.265",
                             PlayerEngineMode.EXO to "ExoPlayer Pro",
                         )
                         engines.forEach { (mode, label) ->

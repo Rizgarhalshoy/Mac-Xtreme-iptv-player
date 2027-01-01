@@ -99,10 +99,10 @@ import com.example.ui.components.StreamLogoCard
 import com.example.ui.player.ActiveEngine
 import com.example.ui.player.ExoPlayerController
 import com.example.ui.player.ExoPlayerSurface
+import com.example.ui.player.MpvPlayerController
+import com.example.ui.player.MpvPlayerSurface
 import com.example.ui.player.PlayerTrackOption
 import com.example.ui.player.StreamPlayerEngine
-import com.example.ui.player.VlcPlayerController
-import com.example.ui.player.VlcPlayerSurface
 import com.example.ui.theme.CatchupTeal
 import com.example.ui.theme.ErrorRose
 import com.example.ui.theme.MonoFamily
@@ -172,15 +172,9 @@ fun PlayerScreen(
 
     val initialEngine = remember(request.streamUrl, request.headers, engineMode) {
         when (engineMode) {
-            PlayerEngineMode.VLC -> ActiveEngine.VLC
+            PlayerEngineMode.MPV -> ActiveEngine.MPV
             PlayerEngineMode.EXO -> ActiveEngine.EXO
-            PlayerEngineMode.AUTO -> {
-                when {
-                    StreamPlayerEngine.isVlcOnlyFormat(request.streamUrl) -> ActiveEngine.VLC
-                    StreamPlayerEngine.requiresCookieHeader(request.headers) -> ActiveEngine.EXO
-                    else -> ActiveEngine.VLC
-                }
-            }
+            PlayerEngineMode.AUTO -> ActiveEngine.MPV
         }
     }
 
@@ -205,25 +199,25 @@ fun PlayerScreen(
 
     val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
     val activeStreamUrl = currentAttempt.url
-    var bypassProxyForVlc by remember(request.streamUrl, reloadNonce) { mutableStateOf(false) }
-    var vlcPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce, bypassProxyForVlc) {
-        mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForVlc) currentAttempt.url else null)
+    var bypassProxyForMpv by remember(request.streamUrl, reloadNonce) { mutableStateOf(false) }
+    var mpvPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce, bypassProxyForMpv) {
+        mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForMpv) currentAttempt.url else null)
     }
-    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine, bypassProxyForVlc) {
-        if (activeEngine != ActiveEngine.VLC) return@LaunchedEffect
+    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine, bypassProxyForMpv) {
+        if (activeEngine != ActiveEngine.MPV) return@LaunchedEffect
         val proxy = localStreamProxy
-        if (proxy == null || bypassProxyForVlc) {
-            vlcPlayableUrl = currentAttempt.url
+        if (proxy == null || bypassProxyForMpv) {
+            mpvPlayableUrl = currentAttempt.url
             return@LaunchedEffect
         }
         val headers = StreamPlayerEngine.sanitizeHeaders(request.headers, currentAttempt.userAgent)
-        vlcPlayableUrl = withContext(Dispatchers.IO) {
+        mpvPlayableUrl = withContext(Dispatchers.IO) {
             proxy.register(currentAttempt.url, headers)
         }
     }
     var lastSpecificError by remember(request.streamUrl) { mutableStateOf<String?>(null) }
 
-    var vlcController by remember { mutableStateOf<VlcPlayerController?>(null) }
+    var mpvController by remember { mutableStateOf<MpvPlayerController?>(null) }
     var exoController by remember { mutableStateOf<ExoPlayerController?>(null) }
 
     val playerFocusRequester = remember { FocusRequester() }
@@ -259,7 +253,7 @@ fun PlayerScreen(
 
     fun togglePlayPause() {
         when (activeEngine) {
-            ActiveEngine.VLC -> vlcController?.togglePlayPause()
+            ActiveEngine.MPV -> mpvController?.togglePlayPause()
             ActiveEngine.EXO -> exoController?.togglePlayPause()
         }
     }
@@ -269,13 +263,13 @@ fun PlayerScreen(
             if (durationMs > 0L) it.coerceAtMost(durationMs) else it
         }
         when (activeEngine) {
-            ActiveEngine.VLC -> vlcController?.seekTo(safeTarget)
+            ActiveEngine.MPV -> mpvController?.seekTo(safeTarget)
             ActiveEngine.EXO -> exoController?.seekTo(safeTarget)
         }
     }
 
     fun switchToOtherEngine(reasonLabel: String) {
-        val nextEngine = if (activeEngine == ActiveEngine.VLC) ActiveEngine.EXO else ActiveEngine.VLC
+        val nextEngine = if (activeEngine == ActiveEngine.MPV) ActiveEngine.EXO else ActiveEngine.MPV
         hasTriedOtherEngine = true
         localStreamProxy?.clearLastError()
         playbackError = null
@@ -289,7 +283,7 @@ fun PlayerScreen(
     }
 
     fun handleEngineError(errorMessage: String) {
-        val proxyErr = if (activeEngine == ActiveEngine.VLC && !bypassProxyForVlc) {
+        val proxyErr = if (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv) {
             localStreamProxy?.lastUpstreamError
         } else {
             null
@@ -304,18 +298,18 @@ fun PlayerScreen(
             lastSpecificError = detailedMessage
         }
 
-        // If the local proxy hit SocketException / Connection reset / EOF, try LibVLC directly!
+        // If the local proxy hit SocketException / Connection reset / EOF, try mpv directly!
         val isResetOrProxyFailure = detailedMessage.contains("Connection reset", ignoreCase = true) ||
             detailedMessage.contains("SocketException", ignoreCase = true) ||
             detailedMessage.contains("EOFException", ignoreCase = true) ||
             detailedMessage.contains("Unexpected end of stream", ignoreCase = true)
-        if (activeEngine == ActiveEngine.VLC && !bypassProxyForVlc && localStreamProxy != null && isResetOrProxyFailure) {
+        if (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv && localStreamProxy != null && isResetOrProxyFailure) {
             localStreamProxy.clearLastError()
-            bypassProxyForVlc = true
+            bypassProxyForMpv = true
             playbackError = null
             isBuffering = true
             hasRenderedVideoFrame = false
-            recoveryLabel = "Direct VLC"
+            recoveryLabel = "Direct mpv"
             return
         }
 
@@ -324,7 +318,7 @@ fun PlayerScreen(
         val isTokenizedStalker = request.cmd.isNotBlank() && StreamPlayerEngine.requiresCookieHeader(request.headers)
         if (!isTokenizedStalker && nextIdx < recoveryAttempts.size) {
             val nextAttempt = recoveryAttempts[nextIdx]
-            if (activeEngine == ActiveEngine.VLC && nextAttempt.useLegacyHttpStack && nextIdx + 1 < recoveryAttempts.size) {
+            if (activeEngine == ActiveEngine.MPV && nextAttempt.useLegacyHttpStack && nextIdx + 1 < recoveryAttempts.size) {
                 attemptIndex = nextIdx + 1
                 recoveryLabel = recoveryAttempts[nextIdx + 1].label.ifBlank { "Retry" }
             } else {
@@ -338,7 +332,7 @@ fun PlayerScreen(
         }
         // Automatically escalate to the OTHER built-in engine in AUTO mode!
         if (engineMode == PlayerEngineMode.AUTO && !hasTriedOtherEngine) {
-            val targetName = if (activeEngine == ActiveEngine.VLC) "ExoPlayer Pro" else "LibVLC Engine"
+            val targetName = if (activeEngine == ActiveEngine.MPV) "ExoPlayer Pro" else "mpv HEVC"
             switchToOtherEngine("→ $targetName")
             return
         }
@@ -360,7 +354,7 @@ fun PlayerScreen(
                 activeDecoder = DecoderMode.SW
             }
             engineMode == PlayerEngineMode.AUTO && !hasTriedOtherEngine -> {
-                val targetName = if (activeEngine == ActiveEngine.VLC) "ExoPlayer Pro" else "LibVLC Engine"
+                val targetName = if (activeEngine == ActiveEngine.MPV) "ExoPlayer Pro" else "mpv HEVC"
                 switchToOtherEngine("Black screen fix → $targetName")
             }
         }
@@ -406,12 +400,12 @@ fun PlayerScreen(
                         true
                     }
                     Key.MediaPlay -> {
-                        if (activeEngine == ActiveEngine.VLC) vlcController?.play() else exoController?.play()
+                        if (activeEngine == ActiveEngine.MPV) mpvController?.play() else exoController?.play()
                         controlsVisible = true
                         true
                     }
                     Key.MediaPause -> {
-                        if (activeEngine == ActiveEngine.VLC) vlcController?.pause() else exoController?.pause()
+                        if (activeEngine == ActiveEngine.MPV) mpvController?.pause() else exoController?.pause()
                         controlsVisible = true
                         true
                     }
@@ -490,13 +484,13 @@ fun PlayerScreen(
                 }
             },
     ) {
-        // Active Universal Video Engine (Built-in LibVLC OR Media3 ExoPlayer with TextureView)
+        // Active Universal Video Engine (Built-in mpv-android HEVC/H.265 OR Media3 ExoPlayer)
         when (activeEngine) {
-            ActiveEngine.VLC -> {
-                val resolvedVlcUrl = vlcPlayableUrl
-                if (resolvedVlcUrl != null) {
-                    VlcPlayerSurface(
-                        url = resolvedVlcUrl,
+            ActiveEngine.MPV -> {
+                val resolvedMpvUrl = mpvPlayableUrl
+                if (resolvedMpvUrl != null) {
+                    MpvPlayerSurface(
+                        url = resolvedMpvUrl,
                         headers = request.headers,
                         userAgentOverride = currentAttempt.userAgent,
                         bufferProfile = bufferProfile,
@@ -506,7 +500,7 @@ fun PlayerScreen(
                         isLive = request.isLive,
                         initialPositionMs = request.initialPositionMs,
                         reloadKey = reloadNonce,
-                        onControllerReady = { vlcController = it },
+                        onControllerReady = { mpvController = it },
                         onIsPlayingChanged = { isPlaying = it },
                         onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
                         onVideoFrameReady = {
@@ -655,7 +649,7 @@ fun PlayerScreen(
                                 Text(strings.retry, color = MaterialTheme.colorScheme.onPrimary)
                             }
                         }
-                        val altEngineLabel = if (activeEngine == ActiveEngine.VLC) "ExoPlayer" else "VLC Engine"
+                        val altEngineLabel = if (activeEngine == ActiveEngine.MPV) "ExoPlayer" else "mpv Engine"
                         Surface(
                             onClick = { switchToOtherEngine(altEngineLabel) },
                             shape = RoundedCornerShape(12.dp),
@@ -924,12 +918,12 @@ fun PlayerScreen(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            // Engine Switcher (AUTO -> VLC -> EXO)
+                            // Engine Switcher (AUTO -> MPV -> EXO)
                             PlayerControlPill(
                                 icon = Icons.Rounded.SwapHoriz,
                                 label = when (engineMode) {
                                     PlayerEngineMode.AUTO -> "AUTO:${activeEngine.shortLabel}"
-                                    PlayerEngineMode.VLC -> "VLC"
+                                    PlayerEngineMode.MPV -> "MPV"
                                     PlayerEngineMode.EXO -> "EXO"
                                 },
                                 accentBorder = true,
@@ -943,7 +937,7 @@ fun PlayerScreen(
                                     isBuffering = true
                                     hasRenderedVideoFrame = false
                                     activeEngine = when (next) {
-                                        PlayerEngineMode.VLC -> ActiveEngine.VLC
+                                        PlayerEngineMode.MPV -> ActiveEngine.MPV
                                         PlayerEngineMode.EXO -> ActiveEngine.EXO
                                         PlayerEngineMode.AUTO -> initialEngine
                                     }
@@ -1120,8 +1114,8 @@ fun PlayerScreen(
                         audioTracks.forEach { option ->
                             Surface(
                                 onClick = {
-                                    if (activeEngine == ActiveEngine.VLC) {
-                                        vlcController?.selectAudioTrack(option.id)
+                                    if (activeEngine == ActiveEngine.MPV) {
+                                        mpvController?.selectAudioTrack(option.id)
                                     } else {
                                         exoController?.selectAudioTrack(option)
                                     }
@@ -1146,8 +1140,8 @@ fun PlayerScreen(
                     Text(strings.subtitleTracks, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     Surface(
                         onClick = {
-                            if (activeEngine == ActiveEngine.VLC) {
-                                vlcController?.disableSubtitles()
+                            if (activeEngine == ActiveEngine.MPV) {
+                                mpvController?.disableSubtitles()
                             } else {
                                 exoController?.disableSubtitles()
                             }
@@ -1168,8 +1162,8 @@ fun PlayerScreen(
                     subtitleTracks.forEach { option ->
                         Surface(
                             onClick = {
-                                if (activeEngine == ActiveEngine.VLC) {
-                                    vlcController?.selectSubtitleTrack(option.id)
+                                if (activeEngine == ActiveEngine.MPV) {
+                                    mpvController?.selectSubtitleTrack(option.id)
                                 } else {
                                     exoController?.selectSubtitleTrack(option)
                                 }

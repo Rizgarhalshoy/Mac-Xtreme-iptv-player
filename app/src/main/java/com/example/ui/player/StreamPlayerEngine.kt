@@ -38,7 +38,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 enum class ActiveEngine(val shortLabel: String) {
-    VLC("VLC"),
+    MPV("MPV"),
     EXO("EXO"),
 }
 
@@ -375,7 +375,7 @@ object StreamPlayerEngine {
                 "Unsupported stream format — switched engines"
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODING_FAILED ->
-                "Codec not supported by hardware — try SW decoder or VLC Engine"
+                "Codec not supported by hardware — try SW decoder or mpv Engine"
             else -> {
                 val rootMsg = cause?.message?.takeIf { it.isNotBlank() }
                 if (rootMsg != null) "${error.errorCodeName}: $rootMsg" else error.errorCodeName

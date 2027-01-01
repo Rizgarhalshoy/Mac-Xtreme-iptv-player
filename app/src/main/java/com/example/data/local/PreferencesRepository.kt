@@ -43,12 +43,15 @@ enum class BufferProfile(val key: String, val minMs: Int, val maxMs: Int, val pl
 
 enum class PlayerEngineMode(val key: String) {
     AUTO("auto"),
-    VLC("vlc"),
+    MPV("mpv"),
     EXO("exo");
 
     companion object {
-        fun fromKey(key: String): PlayerEngineMode =
-            entries.firstOrNull { it.key == key } ?: AUTO
+        fun fromKey(key: String): PlayerEngineMode = when (key.lowercase()) {
+            "mpv", "vlc" -> MPV
+            "exo" -> EXO
+            else -> AUTO
+        }
     }
 }
 
