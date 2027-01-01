@@ -205,13 +205,14 @@ fun PlayerScreen(
 
     val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
     val activeStreamUrl = currentAttempt.url
-    var vlcPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce) {
-        mutableStateOf<String?>(if (localStreamProxy == null) currentAttempt.url else null)
+    var bypassProxyForVlc by remember(request.streamUrl, reloadNonce) { mutableStateOf(false) }
+    var vlcPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce, bypassProxyForVlc) {
+        mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForVlc) currentAttempt.url else null)
     }
-    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine) {
+    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine, bypassProxyForVlc) {
         if (activeEngine != ActiveEngine.VLC) return@LaunchedEffect
         val proxy = localStreamProxy
-        if (proxy == null) {
+        if (proxy == null || bypassProxyForVlc) {
             vlcPlayableUrl = currentAttempt.url
             return@LaunchedEffect
         }
@@ -276,6 +277,7 @@ fun PlayerScreen(
     fun switchToOtherEngine(reasonLabel: String) {
         val nextEngine = if (activeEngine == ActiveEngine.VLC) ActiveEngine.EXO else ActiveEngine.VLC
         hasTriedOtherEngine = true
+        localStreamProxy?.clearLastError()
         playbackError = null
         isBuffering = true
         hasRenderedVideoFrame = false
@@ -287,7 +289,11 @@ fun PlayerScreen(
     }
 
     fun handleEngineError(errorMessage: String) {
-        val proxyErr = localStreamProxy?.lastUpstreamError
+        val proxyErr = if (activeEngine == ActiveEngine.VLC && !bypassProxyForVlc) {
+            localStreamProxy?.lastUpstreamError
+        } else {
+            null
+        }
         val detailedMessage = when {
             !proxyErr.isNullOrBlank() -> proxyErr
             !errorMessage.contains("could not open or decode", ignoreCase = true) -> errorMessage
@@ -296,6 +302,21 @@ fun PlayerScreen(
         }
         if (!proxyErr.isNullOrBlank() || !errorMessage.contains("could not open or decode", ignoreCase = true)) {
             lastSpecificError = detailedMessage
+        }
+
+        // If the local proxy hit SocketException / Connection reset / EOF, try LibVLC directly!
+        val isResetOrProxyFailure = detailedMessage.contains("Connection reset", ignoreCase = true) ||
+            detailedMessage.contains("SocketException", ignoreCase = true) ||
+            detailedMessage.contains("EOFException", ignoreCase = true) ||
+            detailedMessage.contains("Unexpected end of stream", ignoreCase = true)
+        if (activeEngine == ActiveEngine.VLC && !bypassProxyForVlc && localStreamProxy != null && isResetOrProxyFailure) {
+            localStreamProxy.clearLastError()
+            bypassProxyForVlc = true
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = "Direct VLC"
+            return
         }
 
         val nextIdx = attemptIndex + 1

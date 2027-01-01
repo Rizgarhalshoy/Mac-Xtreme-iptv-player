@@ -31,8 +31,11 @@ import androidx.media3.extractor.ts.TsExtractor
 import com.example.data.local.BufferProfile
 import com.example.data.local.DecoderMode
 import com.example.data.remote.PortalUrlHelper
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 enum class ActiveEngine(val shortLabel: String) {
     VLC("VLC"),
@@ -202,6 +205,7 @@ object StreamPlayerEngine {
             cleaned[k] = v
         }
         cleaned["User-Agent"] = userAgent
+        cleaned["Accept-Encoding"] = "identity"
         if (cleaned.keys.none { it.equals("Accept", ignoreCase = true) }) {
             cleaned["Accept"] = "*/*"
         }
@@ -259,10 +263,15 @@ object StreamPlayerEngine {
                 .setUserAgent(attempt.userAgent)
                 .setDefaultRequestProperties(headers)
                 .setConnectTimeoutMs(12_000)
-                .setReadTimeoutMs(25_000)
+                .setReadTimeoutMs(30_000)
                 .setAllowCrossProtocolRedirects(true)
         } else {
-            OkHttpDataSource.Factory(okHttpClient)
+            val exoHttpClient = okHttpClient.newBuilder()
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+                .retryOnConnectionFailure(true)
+                .build()
+            OkHttpDataSource.Factory(exoHttpClient)
                 .setUserAgent(attempt.userAgent)
                 .setDefaultRequestProperties(headers)
         }

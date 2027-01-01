@@ -1,15 +1,23 @@
 package com.example.data.remote
 
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
+import java.io.EOFException
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
+import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -17,16 +25,17 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
 
 /**
- * Loopback-only (127.0.0.1) HTTP stream relay backed by OkHttp + SmartDns.
+ * Loopback-only (127.0.0.1) HTTP stream relay backed by HTTP/1.1 OkHttp + SmartDns
+ * with progressive header/User-Agent fallback and raw HttpURLConnection fallback.
  *
- * Ensures BOTH LibVLC and ExoPlayer receive:
- *  - Full Stalker/MAG headers (Cookie: mac=..., X-User-Agent, Authorization: Bearer, Referer, User-Agent)
- *  - SmartDns (Cloudflare/Google DoH fallback for blocked IPTV domains)
- *  - Reliable HTTP 301/302/307/308 redirect following with headers preserved
- *  - Automatic HLS (.m3u8) playlist URL rewriting so every segment carries the required headers
- *  - Exact upstream HTTP/HTML error diagnostics instead of vague "could not open stream" errors
+ * Specifically solves IPTV edge-server "SocketException: Connection reset" errors caused by:
+ *  - HTTP/2 or stale pooled sockets
+ *  - Automatic Accept-Encoding: gzip on raw MPEG-TS streams
+ *  - CDN/edge servers rejecting Stalker Cookie / X-User-Agent / Authorization headers
+ *  - Non-standard HTTP/1.0 responses that OkHttp rejects
  */
 class LocalStreamProxy(baseClient: OkHttpClient) {
 
@@ -35,13 +44,27 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         val headers: Map<String, String>,
     )
 
+    private sealed class UpstreamResult {
+        data class OkHttpResp(val response: okhttp3.Response, val finalUrl: String) : UpstreamResult()
+        data class RawConn(val conn: HttpURLConnection, val stream: InputStream, val finalUrl: String) : UpstreamResult()
+    }
+
+    private data class RequestProfile(
+        val label: String,
+        val headers: Map<String, String>,
+        val sendRange: Boolean,
+        val useConnectionClose: Boolean,
+    )
+
     private val streamClient: OkHttpClient = baseClient.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
-        .retryOnConnectionFailure(true)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val targets = ConcurrentHashMap<String, ProxyTarget>()
@@ -70,7 +93,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
     @Synchronized
     fun ensureStarted(): Int {
         if (running && serverSocket != null && port > 0) return port
-        val socket = ServerSocket(0, 16, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        val socket = ServerSocket(0, 24, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
         serverSocket = socket
         port = socket.localPort
         running = true
@@ -123,7 +146,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
 
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 30_000
+            sock.soTimeout = 35_000
             val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
             val out = BufferedOutputStream(sock.getOutputStream())
 
@@ -157,139 +180,299 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             }
 
             val rangeHeader = clientHeaders.entries.firstOrNull { it.key.equals("Range", true) }?.value
-            val response = runCatching {
-                executeWithRedirects(target.url, target.headers, rangeHeader, method)
+            val isLikelyVod = target.url.substringBefore('?').lowercase(Locale.US).let {
+                it.endsWith(".mp4") || it.endsWith(".mkv") || it.endsWith(".avi") || it.endsWith(".mov")
+            }
+
+            val upstream = runCatching {
+                openUpstreamWithFallback(target.url, target.headers, rangeHeader, method, isLikelyVod)
             }.getOrElse { err ->
                 val host = runCatching { target.url.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
                 val msg = "${err::class.java.simpleName}: ${err.message.orEmpty()}"
-                lastErrorRef.compareAndSet(null, if (host.isNotBlank()) "$host — $msg" else msg)
-                writeSimpleError(out, 502, "Bad Gateway", msg)
+                val full = if (host.isNotBlank()) "$host — $msg" else msg
+                lastErrorRef.set(full)
+                writeSimpleError(out, 502, "Bad Gateway", full)
                 return
             }
 
-            response.use { resp ->
-                val finalUrl = resp.request.url.toString()
-                val code = resp.code
-                val contentType = resp.header("Content-Type").orEmpty()
-
-                if (!resp.isSuccessful) {
-                    val snippet = runCatching {
-                        resp.body?.string().orEmpty()
-                            .replace(Regex("<[^>]+>"), " ")
-                            .replace(Regex("\\s+"), " ")
-                            .trim()
-                            .take(110)
-                    }.getOrDefault("")
-                    val host = resp.request.url.host
-                    val detail = buildString {
-                        append("HTTP $code")
-                        if (host.isNotBlank()) append(" ($host)")
-                        if (snippet.isNotBlank() && !snippet.equals("null", true)) append(": $snippet")
+            when (upstream) {
+                is UpstreamResult.OkHttpResp -> {
+                    upstream.response.use { resp ->
+                        streamResponseBody(
+                            code = resp.code,
+                            message = resp.message.ifBlank { "OK" },
+                            contentType = resp.header("Content-Type").orEmpty(),
+                            contentLength = resp.body?.contentLength() ?: -1L,
+                            contentRange = resp.header("Content-Range"),
+                            acceptRanges = resp.header("Accept-Ranges"),
+                            inputStream = resp.body?.byteStream(),
+                            finalUrl = upstream.finalUrl,
+                            targetHeaders = target.headers,
+                            method = method,
+                            out = out,
+                        )
                     }
-                    lastErrorRef.set(detail)
-                    writeSimpleError(out, code, resp.message.ifBlank { "Error" }, detail)
-                    return
                 }
-
-                if (method == "HEAD") {
-                    val headOut = buildString {
-                        append("HTTP/1.1 $code OK\r\n")
-                        append("Content-Type: ${contentType.ifBlank { "video/mp2t" }}\r\n")
-                        resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
-                        append("Connection: close\r\n\r\n")
-                    }
-                    out.write(headOut.toByteArray(Charsets.ISO_8859_1))
-                    out.flush()
-                    return
-                }
-
-                val body = resp.body ?: run {
-                    lastErrorRef.set("Empty stream body from ${resp.request.url.host}")
-                    writeSimpleError(out, 502, "Bad Gateway", "Empty body")
-                    return
-                }
-
-                val buffered = BufferedInputStream(body.byteStream(), 32 * 1024)
-                buffered.mark(2048)
-                val sniffBytes = ByteArray(1024)
-                val sniffLen = buffered.read(sniffBytes).coerceAtLeast(0)
-                buffered.reset()
-                val headText = String(sniffBytes, 0, sniffLen, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-                val headLower = headText.lowercase(Locale.US)
-
-                val isHtml = headLower.startsWith("<!doctype html") || headLower.startsWith("<html")
-                if (isHtml) {
-                    val host = resp.request.url.host
-                    val msg = if (headLower.contains("cloudflare") || headLower.contains("cf-ray")) {
-                        "Blocked by Cloudflare on $host"
-                    } else {
-                        "Server ($host) returned HTML page instead of live video"
-                    }
-                    lastErrorRef.set(msg)
-                    writeSimpleError(out, 502, "Bad Gateway", msg)
-                    return
-                }
-
-                val isM3u8 = headText.startsWith("#EXTM3U", ignoreCase = true) ||
-                    contentType.contains("mpegurl", ignoreCase = true) ||
-                    finalUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
-
-                if (isM3u8) {
-                    val playlistText = buffered.readBytes().toString(Charsets.UTF_8)
-                    val rewritten = rewriteHlsPlaylist(playlistText, finalUrl, target.headers)
-                    val payload = rewritten.toByteArray(Charsets.UTF_8)
-                    val headerStr = buildString {
-                        append("HTTP/1.1 200 OK\r\n")
-                        append("Content-Type: application/vnd.apple.mpegurl\r\n")
-                        append("Content-Length: ${payload.size}\r\n")
-                        append("Access-Control-Allow-Origin: *\r\n")
-                        append("Connection: close\r\n\r\n")
-                    }
-                    out.write(headerStr.toByteArray(Charsets.ISO_8859_1))
-                    out.write(payload)
-                    out.flush()
-                    return
-                }
-
-                // Raw live MPEG-TS / video stream pass-through
-                val resolvedContentType = when {
-                    contentType.isBlank() || contentType.equals("application/octet-stream", true) -> "video/mp2t"
-                    else -> contentType
-                }
-                val contentLen = body.contentLength()
-                val headerStr = buildString {
-                    append("HTTP/1.1 $code ${resp.message.ifBlank { "OK" }}\r\n")
-                    append("Content-Type: $resolvedContentType\r\n")
-                    if (contentLen > 0L) append("Content-Length: $contentLen\r\n")
-                    resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
-                    resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
-                    append("Cache-Control: no-cache\r\n")
-                    append("Connection: close\r\n\r\n")
-                }
-                out.write(headerStr.toByteArray(Charsets.ISO_8859_1))
-                out.flush()
-
-                val buffer = ByteArray(32 * 1024)
-                while (true) {
-                    val read = buffered.read(buffer)
-                    if (read == -1) break
-                    runCatching {
-                        out.write(buffer, 0, read)
-                        out.flush()
-                    }.onFailure {
-                        return
+                is UpstreamResult.RawConn -> {
+                    try {
+                        streamResponseBody(
+                            code = upstream.conn.responseCode,
+                            message = upstream.conn.responseMessage.orEmpty().ifBlank { "OK" },
+                            contentType = upstream.conn.contentType.orEmpty(),
+                            contentLength = upstream.conn.contentLengthLong,
+                            contentRange = upstream.conn.getHeaderField("Content-Range"),
+                            acceptRanges = upstream.conn.getHeaderField("Accept-Ranges"),
+                            inputStream = upstream.stream,
+                            finalUrl = upstream.finalUrl,
+                            targetHeaders = target.headers,
+                            method = method,
+                            out = out,
+                        )
+                    } finally {
+                        runCatching { upstream.stream.close() }
+                        runCatching { upstream.conn.disconnect() }
                     }
                 }
             }
         }
     }
 
-    private fun executeWithRedirects(
+    private fun streamResponseBody(
+        code: Int,
+        message: String,
+        contentType: String,
+        contentLength: Long,
+        contentRange: String?,
+        acceptRanges: String?,
+        inputStream: InputStream?,
+        finalUrl: String,
+        targetHeaders: Map<String, String>,
+        method: String,
+        out: BufferedOutputStream,
+    ) {
+        if (code !in 200..299) {
+            val snippet = runCatching {
+                inputStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+                    .replace(Regex("<[^>]+>"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                    .take(110)
+            }.getOrDefault("")
+            val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
+            val detail = buildString {
+                append("HTTP $code")
+                if (host.isNotBlank()) append(" ($host)")
+                if (snippet.isNotBlank() && !snippet.equals("null", true)) append(": $snippet")
+            }
+            lastErrorRef.set(detail)
+            writeSimpleError(out, code, message, detail)
+            return
+        }
+
+        if (method == "HEAD") {
+            val headOut = buildString {
+                append("HTTP/1.1 $code OK\r\n")
+                append("Content-Type: ${contentType.ifBlank { "video/mp2t" }}\r\n")
+                acceptRanges?.let { append("Accept-Ranges: $it\r\n") }
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(headOut.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            return
+        }
+
+        if (inputStream == null) {
+            val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
+            lastErrorRef.set("Empty stream body from $host")
+            writeSimpleError(out, 502, "Bad Gateway", "Empty body")
+            return
+        }
+
+        val buffered = BufferedInputStream(inputStream, 32 * 1024)
+        buffered.mark(2048)
+        val sniffBytes = ByteArray(1024)
+        val sniffLen = runCatching { buffered.read(sniffBytes).coerceAtLeast(0) }.getOrDefault(0)
+        runCatching { buffered.reset() }
+        val headText = String(sniffBytes, 0, sniffLen, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val headLower = headText.lowercase(Locale.US)
+
+        val isHtml = headLower.startsWith("<!doctype html") || headLower.startsWith("<html")
+        if (isHtml) {
+            val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
+            val msg = if (headLower.contains("cloudflare") || headLower.contains("cf-ray")) {
+                "Blocked by Cloudflare on $host"
+            } else {
+                "Server ($host) returned HTML page instead of live video"
+            }
+            lastErrorRef.set(msg)
+            writeSimpleError(out, 502, "Bad Gateway", msg)
+            return
+        }
+
+        val isM3u8 = headText.startsWith("#EXTM3U", ignoreCase = true) ||
+            contentType.contains("mpegurl", ignoreCase = true) ||
+            finalUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+
+        if (isM3u8) {
+            val playlistText = buffered.readBytes().toString(Charsets.UTF_8)
+            val rewritten = rewriteHlsPlaylist(playlistText, finalUrl, targetHeaders)
+            val payload = rewritten.toByteArray(Charsets.UTF_8)
+            val headerStr = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: application/vnd.apple.mpegurl\r\n")
+                append("Content-Length: ${payload.size}\r\n")
+                append("Access-Control-Allow-Origin: *\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(headerStr.toByteArray(Charsets.ISO_8859_1))
+            out.write(payload)
+            out.flush()
+            return
+        }
+
+        val resolvedContentType = when {
+            contentType.isBlank() || contentType.equals("application/octet-stream", true) -> "video/mp2t"
+            else -> contentType
+        }
+        val headerStr = buildString {
+            append("HTTP/1.1 $code $message\r\n")
+            append("Content-Type: $resolvedContentType\r\n")
+            if (contentLength > 0L) append("Content-Length: $contentLength\r\n")
+            contentRange?.let { append("Content-Range: $it\r\n") }
+            acceptRanges?.let { append("Accept-Ranges: $it\r\n") }
+            append("Cache-Control: no-cache\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(headerStr.toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+
+        val buffer = ByteArray(32 * 1024)
+        while (true) {
+            val read = runCatching { buffered.read(buffer) }.getOrDefault(-1)
+            if (read == -1) break
+            runCatching {
+                out.write(buffer, 0, read)
+                out.flush()
+            }.onFailure {
+                return
+            }
+        }
+    }
+
+    private fun buildRequestProfiles(
+        baseHeaders: Map<String, String>,
+        isLikelyVod: Boolean,
+    ): List<RequestProfile> {
+        val cleanedBase = linkedMapOf<String, String>()
+        baseHeaders.forEach { (k, v) ->
+            if (v.isBlank() || k.equals("Connection", true) || k.equals("Accept-Encoding", true)) return@forEach
+            cleanedBase[k] = v
+        }
+        val origUa = cleanedBase.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+            ?: "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
+
+        val cookieOnly = linkedMapOf<String, String>("User-Agent" to origUa, "Accept" to "*/*").apply {
+            cleanedBase.entries.firstOrNull { it.key.equals("Cookie", true) }?.let { put("Cookie", it.value) }
+            cleanedBase.entries.firstOrNull { it.key.equals("Referer", true) }?.let { put("Referer", it.value) }
+        }
+
+        val vlcMinimal = linkedMapOf(
+            "User-Agent" to "VLC/3.0.20 LibVLC/3.0.20",
+            "Accept" to "*/*",
+        )
+
+        val ffmpegMinimal = linkedMapOf(
+            "User-Agent" to "Lavf/60.16.100",
+            "Accept" to "*/*",
+        )
+
+        val smartersMinimal = linkedMapOf(
+            "User-Agent" to "IPTVSmartersPro",
+            "Accept" to "*/*",
+        )
+
+        return listOf(
+            RequestProfile("full", cleanedBase, sendRange = isLikelyVod, useConnectionClose = true),
+            RequestProfile("cookie_only", cookieOnly, sendRange = false, useConnectionClose = true),
+            RequestProfile("vlc_clean", vlcMinimal, sendRange = false, useConnectionClose = true),
+            RequestProfile("ffmpeg_clean", ffmpegMinimal, sendRange = false, useConnectionClose = true),
+            RequestProfile("smarters_clean", smartersMinimal, sendRange = false, useConnectionClose = true),
+        )
+    }
+
+    private fun openUpstreamWithFallback(
+        startUrl: String,
+        baseHeaders: Map<String, String>,
+        rangeHeader: String?,
+        method: String,
+        isLikelyVod: Boolean,
+    ): UpstreamResult {
+        val profiles = buildRequestProfiles(baseHeaders, isLikelyVod)
+        var lastThrowable: Throwable? = null
+        var lastHttpResp: okhttp3.Response? = null
+        var lastHttpUrl: String = startUrl
+
+        for (profile in profiles) {
+            try {
+                val (resp, finalUrl) = executeOkHttpWithRedirects(
+                    startUrl = startUrl,
+                    headers = profile.headers,
+                    rangeHeader = if (profile.sendRange) rangeHeader else null,
+                    method = method,
+                    useConnectionClose = profile.useConnectionClose,
+                )
+                if (resp.isSuccessful) {
+                    lastHttpResp?.close()
+                    return UpstreamResult.OkHttpResp(resp, finalUrl)
+                }
+                val retryableHttp = resp.code in setOf(400, 403, 406, 408, 421, 502, 503)
+                lastHttpResp?.close()
+                lastHttpResp = resp
+                lastHttpUrl = finalUrl
+                if (!retryableHttp) {
+                    return UpstreamResult.OkHttpResp(resp, finalUrl)
+                }
+            } catch (e: Throwable) {
+                lastThrowable = e
+                val retryableErr = e is SocketException ||
+                    e is EOFException ||
+                    e is ProtocolException ||
+                    e is SSLException ||
+                    (e.message?.contains("reset", ignoreCase = true) == true) ||
+                    (e.message?.contains("unexpected end of stream", ignoreCase = true) == true)
+                if (!retryableErr) {
+                    throw e
+                }
+            }
+        }
+
+        // Final fallback: raw HttpURLConnection (bypasses OkHttp framing/HTTP quirks completely)
+        val rawAttempt = runCatching {
+            openRawHttpUrlConnection(
+                startUrl = startUrl,
+                userAgent = "VLC/3.0.20 LibVLC/3.0.20",
+                rangeHeader = if (isLikelyVod) rangeHeader else null,
+                method = method,
+            )
+        }
+        rawAttempt.getOrNull()?.let { raw ->
+            lastHttpResp?.close()
+            return raw
+        }
+
+        if (lastHttpResp != null) {
+            return UpstreamResult.OkHttpResp(lastHttpResp, lastHttpUrl)
+        }
+        throw (rawAttempt.exceptionOrNull() ?: lastThrowable ?: IllegalStateException("Stream connection failed"))
+    }
+
+    private fun executeOkHttpWithRedirects(
         startUrl: String,
         headers: Map<String, String>,
         rangeHeader: String?,
         method: String,
-    ): okhttp3.Response {
+        useConnectionClose: Boolean,
+    ): Pair<okhttp3.Response, String> {
         var currentUrl = startUrl
         val startHost = startUrl.toHttpUrlOrNull()?.host.orEmpty()
 
@@ -299,10 +482,18 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
 
             val currentHost = currentUrl.toHttpUrlOrNull()?.host.orEmpty()
             headers.forEach { (k, v) ->
-                if (v.isBlank() || k.equals("Connection", true)) return@forEach
-                // Drop Bearer Authorization when hopping to a different CDN host
-                if (k.equals("Authorization", true) && !currentHost.equals(startHost, true)) return@forEach
+                if (v.isBlank() || k.equals("Connection", true) || k.equals("Accept-Encoding", true)) return@forEach
+                // Drop Bearer Authorization & X-User-Agent when hopping to a different CDN host
+                if (!currentHost.equals(startHost, true) &&
+                    (k.equals("Authorization", true) || k.equals("X-User-Agent", true))
+                ) {
+                    return@forEach
+                }
                 reqBuilder.header(k, v)
+            }
+            reqBuilder.header("Accept-Encoding", "identity")
+            if (useConnectionClose) {
+                reqBuilder.header("Connection", "close")
             }
             if (!rangeHeader.isNullOrBlank()) {
                 reqBuilder.header("Range", rangeHeader)
@@ -311,13 +502,52 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             val resp = streamClient.newCall(reqBuilder.build()).execute()
             if (resp.code in setOf(301, 302, 303, 307, 308)) {
                 val location = resp.header("Location")
+                if (location.isNullOrBlank()) return resp to currentUrl
                 resp.close()
-                if (location.isNullOrBlank()) return resp
                 val next = currentUrl.toHttpUrlOrNull()?.resolve(location)?.toString() ?: location
                 currentUrl = next
                 continue
             }
-            return resp
+            return resp to currentUrl
+        }
+        throw IllegalStateException("Too many stream redirects")
+    }
+
+    private fun openRawHttpUrlConnection(
+        startUrl: String,
+        userAgent: String,
+        rangeHeader: String?,
+        method: String,
+    ): UpstreamResult.RawConn {
+        var currentUrl = startUrl
+        for (hop in 0..8) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12_000
+                readTimeout = 30_000
+                instanceFollowRedirects = false
+                requestMethod = method
+                useCaches = false
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "close")
+                if (!rangeHeader.isNullOrBlank()) {
+                    setRequestProperty("Range", rangeHeader)
+                }
+            }
+            val code = conn.responseCode
+            if (code in setOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                runCatching { conn.disconnect() }
+                if (location.isNullOrBlank()) {
+                    throw IllegalStateException("Redirect missing Location header (HTTP $code)")
+                }
+                currentUrl = currentUrl.toHttpUrlOrNull()?.resolve(location)?.toString()
+                    ?: URL(URL(currentUrl), location).toString()
+                continue
+            }
+            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            return UpstreamResult.RawConn(conn, stream, currentUrl)
         }
         throw IllegalStateException("Too many stream redirects")
     }
