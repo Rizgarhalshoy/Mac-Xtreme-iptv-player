@@ -491,10 +491,13 @@ fun SectionHeader(
 fun extractQualityTag(title: String): String? {
     val upper = title.uppercase()
     return when {
-        upper.contains("4K") || upper.contains("UHD") -> "4K"
+        upper.contains("8K") || upper.contains("4320") -> "8K"
+        upper.contains("4K") || upper.contains("UHD") || upper.contains("2160") -> "4K"
+        upper.contains("2K") || upper.contains("1440") -> "2K"
         upper.contains("FHD") || upper.contains("1080") -> "FHD"
-        upper.contains("HEVC") || upper.contains("H265") -> "HEVC"
-        upper.contains(" HD") || upper.endsWith("HD") -> "HD"
+        upper.contains("HEVC") || upper.contains("H265") || upper.contains("H.265") -> "HEVC"
+        upper.contains(" HD") || upper.endsWith("HD") || upper.contains("720") -> "HD"
+        upper.contains(" SD") || upper.endsWith("SD") || upper.contains("480") -> "SD"
         else -> null
     }
 }

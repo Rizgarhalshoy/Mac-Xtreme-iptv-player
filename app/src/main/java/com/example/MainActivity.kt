@@ -335,6 +335,7 @@ fun KurdStbApp(
                                         when (tab) {
                                             MainTab.HOME -> HomeScreen(
                                                 activePortal = activePortal,
+                                                portals = portals,
                                                 portalCount = portals.size,
                                                 liveCount = liveStreams.size,
                                                 movieCount = movieStreams.size,
@@ -347,6 +348,8 @@ fun KurdStbApp(
                                                 onToggleLanguage = viewModel::toggleLanguage,
                                                 onOpenSettings = viewModel::openSettings,
                                                 onAddPortal = viewModel::openAddPortalDialog,
+                                                onBulkImport = viewModel::openBulkImportDialog,
+                                                onSwitchPortal = viewModel::switchPortal,
                                                 onSyncPortal = viewModel::syncActivePortal,
                                                 onOpenQuickStream = viewModel::openQuickStreamDialog,
                                                 onNavigateTab = viewModel::selectTab,

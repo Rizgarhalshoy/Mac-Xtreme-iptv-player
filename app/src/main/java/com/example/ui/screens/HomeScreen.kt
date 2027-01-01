@@ -1,10 +1,18 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,19 +21,22 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.LightMode
@@ -33,12 +44,15 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -48,19 +62,27 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.ContentType
@@ -68,18 +90,24 @@ import com.example.data.local.PortalEntity
 import com.example.data.local.PortalType
 import com.example.data.local.StreamItemEntity
 import com.example.data.local.WatchHistoryEntity
+import com.example.localization.AppLanguage
+import com.example.localization.LocalAppLanguage
 import com.example.localization.LocalAppStrings
 import com.example.ui.components.EmptySectionCard
 import com.example.ui.components.LanguageTogglePill
 import com.example.ui.components.LiveIndicatorBadge
 import com.example.ui.components.PortalTypeBadge
 import com.example.ui.components.PosterArtwork
+import com.example.ui.components.QualityBadge
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StreamLogoCard
-import com.example.ui.components.tvFocusable
 import com.example.ui.components.formatPortalExpiry
+import com.example.ui.components.formatRemainingDaysLabel
 import com.example.ui.components.isPortalExpired
 import com.example.ui.components.isPortalExpiringSoon
+import com.example.ui.components.portalHostDisplay
+import com.example.ui.components.portalPrimaryCode
+import com.example.ui.components.tvFocusable
 import com.example.ui.theme.CatchupTeal
 import com.example.ui.theme.ErrorRose
 import com.example.ui.theme.MonoFamily
@@ -87,16 +115,22 @@ import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.OnlineEmerald
+import com.example.ui.theme.OutfitFamily
 import com.example.ui.theme.RatingAmber
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.viewmodel.MainTab
 
+private val LiveTileGradient = listOf(Color(0xFF0EA5E9), Color(0xFF1D4ED8))
+private val MoviesTileGradient = listOf(Color(0xFFF97316), Color(0xFFBE123C))
+private val SeriesTileGradient = listOf(Color(0xFF8B5CF6), Color(0xFF4338CA))
+
 @Composable
 fun HomeScreen(
     activePortal: PortalEntity?,
-    portalCount: Int = 0,
+    portals: List<PortalEntity> = emptyList(),
+    portalCount: Int = portals.size,
     liveCount: Int,
     movieCount: Int,
     seriesCount: Int,
@@ -108,6 +142,8 @@ fun HomeScreen(
     onToggleLanguage: () -> Unit,
     onOpenSettings: () -> Unit,
     onAddPortal: (PortalType) -> Unit,
+    onBulkImport: () -> Unit = {},
+    onSwitchPortal: (Long) -> Unit = {},
     onSyncPortal: () -> Unit,
     onOpenQuickStream: () -> Unit,
     onNavigateTab: (MainTab) -> Unit,
@@ -116,13 +152,14 @@ fun HomeScreen(
     onResumeHistory: (WatchHistoryEntity) -> Unit,
 ) {
     val strings = LocalAppStrings.current
+    val isKurdish = LocalAppLanguage.current == AppLanguage.KURDISH
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Top Header Bar
+        // Smarters Pro Top Header
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -132,14 +169,15 @@ fun HomeScreen(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
                 ) {
                     val logoPreviewPainter = if (LocalInspectionMode.current) {
                         painterResource(R.drawable.ic_mx_logo)
                     } else null
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(13.dp),
                         color = Color(0xFF020A17),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
                         modifier = Modifier.size(44.dp),
                     ) {
                         AsyncImage(
@@ -151,21 +189,49 @@ fun HomeScreen(
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = strings.appName,
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = if (isKurdish) MaterialTheme.typography.titleMedium.fontFamily else OutfitFamily,
+                                fontWeight = FontWeight.Bold,
+                            ),
                             color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            text = strings.appSubtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary,
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "SD • HD • FHD • 4K",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = MonoFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.5.sp,
+                                ),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "•",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextTertiary,
+                            )
+                            Text(
+                                text = "SMARTERS PRO UI",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = MonoFamily,
+                                    fontSize = 9.sp,
+                                ),
+                                color = TextSecondary,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     LanguageTogglePill(onToggle = onToggleLanguage)
                     IconButton(
                         onClick = onToggleTheme,
@@ -191,34 +257,83 @@ fun HomeScreen(
             }
         }
 
-        // Hero Banner / Active Portal Status Card
+        // Iconic Smarters Pro Big 3 Gradient Tiles (Live TV, Movies, Series)
         item {
-            HeroPortalCard(
-                activePortal = activePortal,
-                portalCount = portalCount,
+            SmartersHeroTiles(
+                liveLabel = strings.navLive,
+                moviesLabel = strings.navMovies,
+                seriesLabel = strings.navSeries,
                 liveCount = liveCount,
                 movieCount = movieCount,
                 seriesCount = seriesCount,
                 isSyncing = isSyncing,
-                onSyncPortal = onSyncPortal,
-                onAddPortal = { onAddPortal(PortalType.STALKER) },
-                onOpenSettings = onOpenSettings,
+                isKurdish = isKurdish,
+                onOpenLive = { onNavigateTab(MainTab.LIVE) },
+                onOpenMovies = { onNavigateTab(MainTab.MOVIES) },
+                onOpenSeries = { onNavigateTab(MainTab.SERIES) },
             )
         }
 
-        if (activePortal == null) {
-            // MySTB Multi-Source Quick Setup Cards
+        // Smarters Pro 4 Quick Action Buttons (EPG Guide, Add MAC/XT, Bulk Codes, Direct URL)
+        item {
+            SmartersActionStrip(
+                epgLabel = strings.navGuide,
+                addLabel = if (isKurdish) "زیادکردن" else "Add Code",
+                bulkLabel = if (isKurdish) "بەکۆمەڵ" else "Bulk Add",
+                directLabel = if (isKurdish) "لینکی ڕاست" else "Direct URL",
+                onOpenEpg = { onNavigateTab(MainTab.GUIDE) },
+                onAddPortal = { onAddPortal(PortalType.STALKER) },
+                onBulkImport = onBulkImport,
+                onOpenQuickStream = onOpenQuickStream,
+            )
+        }
+
+        // Active Server Code & Expiration Card OR Quick Setup Sources
+        if (activePortal != null) {
+            item {
+                ActiveServerCodeCard(
+                    portal = activePortal,
+                    portalCount = portalCount,
+                    isSyncing = isSyncing,
+                    isKurdish = isKurdish,
+                    onSyncPortal = onSyncPortal,
+                    onAddPortal = { onAddPortal(PortalType.STALKER) },
+                    onOpenSettings = onOpenSettings,
+                )
+            }
+
+            // Saved Servers & Expiration Switcher (Unlimited Portals)
+            if (portals.size > 1) {
+                item {
+                    SectionHeader(
+                        title = if (isKurdish) "سێرڤەر و کۆدە پاشەکەوتکراوەکان (${portals.size})" else "Saved Servers & Expiration (${portals.size})",
+                        actionText = strings.portals,
+                        onActionClick = onOpenSettings,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(portals, key = { it.id }) { p ->
+                            SavedServerExpiryMiniCard(
+                                portal = p,
+                                isActive = p.id == activePortal.id,
+                                isKurdish = isKurdish,
+                                onClick = { onSwitchPortal(p.id) },
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
             item {
                 SectionHeader(title = strings.addNewSource)
-            }
-            item {
+                Spacer(Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         SourceQuickCard(
                             icon = Icons.Rounded.Router,
                             title = strings.addStalkerTitle,
                             subtitle = strings.addStalkerDesc,
-                            accent = MaterialTheme.colorScheme.primary,
+                            accent = Color(0xFF38BDF8),
                             onClick = { onAddPortal(PortalType.STALKER) },
                             modifier = Modifier.weight(1f).testTag("quick_add_stalker"),
                         )
@@ -251,13 +366,57 @@ fun HomeScreen(
                     }
                 }
             }
+        }
 
-            // Direct Stream URL launcher
+        // Format Engine Capabilities Strip (SD, HD, FHD, 4K, HEVC, MPV+EXO)
+        item {
+            FormatSupportStrip()
+        }
+
+        // Continue Watching
+        if (watchHistory.isNotEmpty()) {
             item {
-                QuickStreamBanner(onClick = onOpenQuickStream)
+                SectionHeader(title = strings.continueWatching)
+                Spacer(Modifier.height(10.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(watchHistory.take(12), key = { it.id }) { entry ->
+                        ContinueWatchingCard(
+                            entry = entry,
+                            onClick = { onResumeHistory(entry) },
+                        )
+                    }
+                }
             }
+        }
 
-            // Empty Artwork Card + Disclaimer
+        // Favorite Channels
+        if (favorites.isNotEmpty()) {
+            item {
+                SectionHeader(
+                    title = strings.favoriteChannels,
+                    actionText = strings.allCategories,
+                    onActionClick = { onNavigateTab(MainTab.LIVE) },
+                )
+                Spacer(Modifier.height(10.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(favorites.take(15), key = { it.id }) { item ->
+                        FavoriteQuickCard(
+                            item = item,
+                            onClick = {
+                                if (item.contentType == ContentType.LIVE) {
+                                    onPlayStream(item)
+                                } else {
+                                    onOpenMediaDetail(item)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Empty artwork card when no portal configured
+        if (activePortal == null) {
             item {
                 EmptySectionCard(
                     icon = Icons.Rounded.LiveTv,
@@ -266,97 +425,578 @@ fun HomeScreen(
                     showArtwork = true,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SmartersHeroTiles(
+    liveLabel: String,
+    moviesLabel: String,
+    seriesLabel: String,
+    liveCount: Int,
+    movieCount: Int,
+    seriesCount: Int,
+    isSyncing: Boolean,
+    isKurdish: Boolean,
+    onOpenLive: () -> Unit,
+    onOpenMovies: () -> Unit,
+    onOpenSeries: () -> Unit,
+) {
+    val pulseTransition = rememberInfiniteTransition(label = "live_dot_pulse")
+    val dotAlpha by pulseTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "dot_alpha",
+    )
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val wideLayout = maxWidth >= 600.dp
+        if (wideLayout) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SmartersGradientTile(
+                    title = liveLabel,
+                    subtitle = if (isKurdish) "پەخشی ڕاستەوخۆ" else "Live Channels",
+                    count = liveCount,
+                    icon = Icons.Rounded.LiveTv,
+                    gradientColors = LiveTileGradient,
+                    showLiveDot = true,
+                    liveDotAlpha = dotAlpha,
+                    isSyncing = isSyncing,
+                    onClick = onOpenLive,
+                    modifier = Modifier.weight(1.2f).height(166.dp).testTag("smarters_tile_live"),
+                )
+                SmartersGradientTile(
+                    title = moviesLabel,
+                    subtitle = if (isKurdish) "فیلمەکانی 4K/FHD" else "VOD Cinema",
+                    count = movieCount,
+                    icon = Icons.Rounded.Movie,
+                    gradientColors = MoviesTileGradient,
+                    onClick = onOpenMovies,
+                    modifier = Modifier.weight(1f).height(166.dp).testTag("smarters_tile_movies"),
+                )
+                SmartersGradientTile(
+                    title = seriesLabel,
+                    subtitle = if (isKurdish) "زنجیرە تەلەفزیۆنییەکان" else "TV Shows",
+                    count = seriesCount,
+                    icon = Icons.Rounded.VideoLibrary,
+                    gradientColors = SeriesTileGradient,
+                    onClick = onOpenSeries,
+                    modifier = Modifier.weight(1f).height(166.dp).testTag("smarters_tile_series"),
+                )
+            }
         } else {
-            // Browse Sections Grid
-            item {
-                SectionHeader(title = strings.browseBySection)
-                Spacer(Modifier.height(10.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SmartersGradientTile(
+                    title = liveLabel,
+                    subtitle = if (isKurdish) "پەخشی ڕاستەوخۆ • SD / HD / FHD / 4K" else "Live Channels • SD / HD / FHD / 4K",
+                    count = liveCount,
+                    icon = Icons.Rounded.LiveTv,
+                    gradientColors = LiveTileGradient,
+                    showLiveDot = true,
+                    liveDotAlpha = dotAlpha,
+                    isSyncing = isSyncing,
+                    onClick = onOpenLive,
+                    modifier = Modifier.fillMaxWidth().height(126.dp).testTag("smarters_tile_live"),
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    SectionTileCard(
-                        icon = Icons.Rounded.LiveTv,
-                        title = strings.navLive,
-                        countLabel = liveCount.toString(),
-                        accent = MaterialTheme.colorScheme.primary,
-                        onClick = { onNavigateTab(MainTab.LIVE) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    SectionTileCard(
+                    SmartersGradientTile(
+                        title = moviesLabel,
+                        subtitle = if (isKurdish) "فیلم • VOD" else "Movies • VOD",
+                        count = movieCount,
                         icon = Icons.Rounded.Movie,
-                        title = strings.navMovies,
-                        countLabel = movieCount.toString(),
-                        accent = Color(0xFF818CF8),
-                        onClick = { onNavigateTab(MainTab.MOVIES) },
-                        modifier = Modifier.weight(1f),
+                        gradientColors = MoviesTileGradient,
+                        onClick = onOpenMovies,
+                        modifier = Modifier.weight(1f).height(124.dp).testTag("smarters_tile_movies"),
+                    )
+                    SmartersGradientTile(
+                        title = seriesLabel,
+                        subtitle = if (isKurdish) "زنجیرەکان" else "Seasons & Eps",
+                        count = seriesCount,
+                        icon = Icons.Rounded.VideoLibrary,
+                        gradientColors = SeriesTileGradient,
+                        onClick = onOpenSeries,
+                        modifier = Modifier.weight(1f).height(124.dp).testTag("smarters_tile_series"),
                     )
                 }
-                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmartersGradientTile(
+    title: String,
+    subtitle: String,
+    count: Int,
+    icon: ImageVector,
+    gradientColors: List<Color>,
+    showLiveDot: Boolean = false,
+    liveDotAlpha: Float = 1f,
+    isSyncing: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(22.dp),
+        color = gradientColors.first(),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+        shadowElevation = 6.dp,
+        modifier = modifier.tvFocusable(shape = RoundedCornerShape(22.dp)),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.linearGradient(gradientColors)),
+        ) {
+            // Subtle glossy diagonal sheen
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.16f),
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.24f),
+                            )
+                        )
+                    )
+            )
+            // Oversized decorative watermark icon
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.14f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(96.dp)
+                    .offset(x = 16.dp, y = 16.dp),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SectionTileCard(
-                        icon = Icons.Rounded.VideoLibrary,
-                        title = strings.navSeries,
-                        countLabel = seriesCount.toString(),
-                        accent = CatchupTeal,
-                        onClick = { onNavigateTab(MainTab.SERIES) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    SectionTileCard(
-                        icon = Icons.Rounded.CalendarMonth,
-                        title = strings.navGuide,
-                        countLabel = "EPG",
-                        accent = RatingAmber,
-                        onClick = { onNavigateTab(MainTab.GUIDE) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-
-            // Quick Stream URL Shortcut
-            item {
-                QuickStreamBanner(onClick = onOpenQuickStream)
-            }
-
-            // Continue Watching
-            if (watchHistory.isNotEmpty()) {
-                item {
-                    SectionHeader(title = strings.continueWatching)
-                    Spacer(Modifier.height(10.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(watchHistory.take(12), key = { it.id }) { entry ->
-                            ContinueWatchingCard(
-                                entry = entry,
-                                onClick = { onResumeHistory(entry) },
-                            )
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(Color.White.copy(alpha = 0.2f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = title,
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.Black.copy(alpha = 0.28f),
+                        border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.28f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (showLiveDot) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .alpha(liveDotAlpha)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFFFF4D6D))
+                                )
+                            }
+                            if (isSyncing && showLiveDot) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(12.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = Color.White,
+                                )
+                            } else {
+                                Text(
+                                    text = "$count",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontFamily = MonoFamily,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = Color.White,
+                                )
+                            }
                         }
                     }
                 }
-            }
-
-            // Favorite Channels
-            if (favorites.isNotEmpty()) {
-                item {
-                    SectionHeader(
-                        title = strings.favoriteChannels,
-                        actionText = strings.allCategories,
-                        onActionClick = { onNavigateTab(MainTab.LIVE) },
+                Column {
+                    Text(
+                        text = title.uppercase(),
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontFamily = OutfitFamily,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp,
+                        ),
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(10.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(favorites.take(15), key = { it.id }) { item ->
-                            FavoriteQuickCard(
-                                item = item,
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmartersActionStrip(
+    epgLabel: String,
+    addLabel: String,
+    bulkLabel: String,
+    directLabel: String,
+    onOpenEpg: () -> Unit,
+    onAddPortal: () -> Unit,
+    onBulkImport: () -> Unit,
+    onOpenQuickStream: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SmartersMiniTile(
+            icon = Icons.Rounded.CalendarMonth,
+            label = epgLabel,
+            accent = RatingAmber,
+            onClick = onOpenEpg,
+            modifier = Modifier.weight(1f).testTag("action_epg_tile"),
+        )
+        SmartersMiniTile(
+            icon = Icons.Rounded.Add,
+            label = addLabel,
+            accent = OnlineEmerald,
+            onClick = onAddPortal,
+            modifier = Modifier.weight(1f).testTag("hero_add_portal_button"),
+        )
+        SmartersMiniTile(
+            icon = Icons.Rounded.PlaylistAdd,
+            label = bulkLabel,
+            accent = Color(0xFF818CF8),
+            onClick = onBulkImport,
+            modifier = Modifier.weight(1f).testTag("home_bulk_import_button"),
+        )
+        SmartersMiniTile(
+            icon = Icons.Rounded.PlayArrow,
+            label = directLabel,
+            accent = Color(0xFF38BDF8),
+            onClick = onOpenQuickStream,
+            modifier = Modifier.weight(1f).testTag("quick_stream_banner"),
+        )
+    }
+}
+
+@Composable
+private fun SmartersMiniTile(
+    icon: ImageVector,
+    label: String,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianSurfaceElevated,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.28f)),
+        modifier = modifier.tvFocusable(shape = RoundedCornerShape(16.dp)),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = accent,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActiveServerCodeCard(
+    portal: PortalEntity,
+    portalCount: Int,
+    isSyncing: Boolean,
+    isKurdish: Boolean,
+    onSyncPortal: () -> Unit,
+    onAddPortal: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val clipboard = LocalClipboardManager.current
+    var revealCode by remember(portal.id) { mutableStateOf(false) }
+
+    val expiryLabel = formatPortalExpiry(portal, strings.unlimited, strings.unknown)
+    val daysRemaining = remember(portal.expiryDate, isKurdish) {
+        formatRemainingDaysLabel(portal.expiryDate, isKurdish)
+    }
+    val expired = isPortalExpired(portal.expiryDate)
+    val expiringSoon = isPortalExpiringSoon(portal.expiryDate)
+    val isUnknown = portal.expiryDate.isBlank()
+    val expiryColor = when {
+        expired -> Color(0xFFFB7185)
+        expiringSoon -> RatingAmber
+        isUnknown -> Color(0xFFB6C4D8)
+        else -> Color(0xFF34D399)
+    }
+
+    val previewPainter = if (LocalInspectionMode.current) {
+        painterResource(R.drawable.img_hero_cinema)
+    } else null
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color(0xFF101622),
+        border = BorderStroke(1.dp, Color(0xFF283750)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            AsyncImage(
+                model = R.drawable.img_hero_cinema,
+                contentDescription = null,
+                placeholder = previewPainter,
+                error = previewPainter,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .matchParentSize()
+                    .alpha(0.28f),
+            )
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                Color(0xFF090D16).copy(alpha = 0.94f),
+                                Color(0xFF0D1422).copy(alpha = 0.85f),
+                            )
+                        )
+                    )
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        PortalTypeBadge(type = portal.type)
+                        Text(
+                            text = portal.name,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color(0xFFF3F7FD),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable(onClick = onOpenSettings),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            onClick = onOpenSettings,
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF162033),
+                            border = BorderStroke(1.dp, Color(0xFF283750)),
+                            modifier = Modifier.testTag("home_switch_portals_button"),
+                        ) {
+                            Text(
+                                text = "${strings.portals} ($portalCount)",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color(0xFFF3F7FD),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+                        Surface(
+                            onClick = onSyncPortal,
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                            modifier = Modifier.testTag("sync_portal_button"),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (isSyncing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color(0xFF38BDF8),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Sync,
+                                        contentDescription = strings.syncNow,
+                                        tint = Color(0xFF38BDF8),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Server Host & Code Box (MAC / Xtream Username)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF0A0E17).copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, Color(0xFF22304A)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = portalHostDisplay(portal),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                                color = Color(0xFF9EB0CA),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = portalPrimaryCode(portal, revealSensitive = revealCode),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = MonoFamily,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                color = Color(0xFF38BDF8),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (portal.type == PortalType.STALKER || portal.type == PortalType.XTREAM) {
+                            IconButton(onClick = { revealCode = !revealCode }) {
+                                Icon(
+                                    imageVector = if (revealCode) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (revealCode) "Hide code" else "Show code",
+                                    tint = Color(0xFF9EB0CA),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(
                                 onClick = {
-                                    if (item.contentType == ContentType.LIVE) {
-                                        onPlayStream(item)
-                                    } else {
-                                        onOpenMediaDetail(item)
-                                    }
+                                    val value = if (portal.type == PortalType.STALKER) portal.macAddress else portal.username
+                                    if (value.isNotBlank()) clipboard.setText(AnnotatedString(value))
                                 },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy code",
+                                    tint = Color(0xFF38BDF8),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Expiration Date + Days Remaining + Connections Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Schedule,
+                            contentDescription = null,
+                            tint = expiryColor,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = if (expired) "${strings.expired}: $expiryLabel" else strings.expiresOn(expiryLabel),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = MonoFamily,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = expiryColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        daysRemaining?.let { daysText ->
+                            QualityBadge(
+                                label = daysText,
+                                containerColor = expiryColor.copy(alpha = 0.16f),
+                                contentColor = expiryColor,
+                            )
+                        }
+                        if (portal.maxConnections.isNotBlank()) {
+                            QualityBadge(
+                                label = "${portal.activeConnections.ifBlank { "0" }}/${portal.maxConnections}",
+                                containerColor = Color(0xFF1E293B),
+                                contentColor = Color(0xFFE2E8F0),
                             )
                         }
                     }
@@ -367,291 +1007,100 @@ fun HomeScreen(
 }
 
 @Composable
-private fun HeroPortalCard(
-    activePortal: PortalEntity?,
-    portalCount: Int,
-    liveCount: Int,
-    movieCount: Int,
-    seriesCount: Int,
-    isSyncing: Boolean,
-    onSyncPortal: () -> Unit,
-    onAddPortal: () -> Unit,
-    onOpenSettings: () -> Unit,
+private fun SavedServerExpiryMiniCard(
+    portal: PortalEntity,
+    isActive: Boolean,
+    isKurdish: Boolean,
+    onClick: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
-    val previewPainter = if (LocalInspectionMode.current) {
-        painterResource(R.drawable.img_hero_cinema)
-    } else null
-
-    val heroBg = Color(0xFF090C12)
-    val heroBorder = Color(0xFF283750)
-    val heroTextPrimary = Color(0xFFF3F7FD)
-    val heroTextSecondary = Color(0xFFB6C4D8)
+    val expired = isPortalExpired(portal.expiryDate)
+    val expiringSoon = isPortalExpiringSoon(portal.expiryDate)
+    val expiryColor = when {
+        expired -> ErrorRose
+        expiringSoon -> RatingAmber
+        else -> OnlineEmerald
+    }
+    val badgeText = formatRemainingDaysLabel(portal.expiryDate, isKurdish)
+        ?: formatPortalExpiry(portal, strings.unlimited, strings.unknown)
 
     Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = Color(0xFF111722),
-        border = BorderStroke(1.dp, heroBorder),
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianSurfaceElevated,
+        border = BorderStroke(
+            width = if (isActive) 1.5.dp else 1.dp,
+            color = if (isActive) MaterialTheme.colorScheme.primary else ObsidianBorder,
+        ),
         modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = if (activePortal == null) 196.dp else 178.dp),
+            .width(196.dp)
+            .tvFocusable(shape = RoundedCornerShape(16.dp)),
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            AsyncImage(
-                model = R.drawable.img_hero_cinema,
-                contentDescription = null,
-                placeholder = previewPainter,
-                error = previewPainter,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.matchParentSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                heroBg.copy(alpha = 0.25f),
-                                heroBg.copy(alpha = 0.90f),
-                            )
-                        )
-                    )
-            )
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                if (activePortal == null) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
-                    ) {
-                        Text(
-                            text = "STALKER • XTREAM • M3U • EPG",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = MonoFamily,
-                                fontWeight = FontWeight.Bold,
-                            ),
-                            color = Color(0xFF38BDF8),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-                    Column {
-                        Text(
-                            text = strings.welcomeTitle,
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = heroTextPrimary,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = strings.welcomeDescription,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = heroTextSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Surface(
-                            onClick = onAddPortal,
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.testTag("hero_add_portal_button"),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = strings.addPortal,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            PortalTypeBadge(type = activePortal.type)
-                            val isActive = activePortal.status.equals("Active", ignoreCase = true) || activePortal.status.isBlank()
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isActive) OnlineEmerald else RatingAmber)
-                                )
-                                Text(
-                                    text = if (isActive) strings.active else activePortal.status,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (isActive) OnlineEmerald else RatingAmber,
-                                )
-                            }
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Surface(
-                                onClick = onAddPortal,
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
-                                modifier = Modifier.testTag("home_quick_add_portal_button"),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Add,
-                                        contentDescription = strings.addPortal,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                            Surface(
-                                onClick = onOpenSettings,
-                                shape = RoundedCornerShape(10.dp),
-                                color = heroBg.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, heroBorder),
-                                modifier = Modifier.testTag("home_switch_portals_button"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = "${strings.portals} ($portalCount)",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = heroTextPrimary,
-                                    )
-                                }
-                            }
-                            Surface(
-                                onClick = onSyncPortal,
-                                shape = RoundedCornerShape(10.dp),
-                                color = heroBg.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, heroBorder),
-                                modifier = Modifier.testTag("sync_portal_button"),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (isSyncing) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = Color(0xFF38BDF8),
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Sync,
-                                            contentDescription = strings.syncNow,
-                                            tint = Color(0xFF38BDF8),
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Column {
-                        Text(
-                            text = activePortal.name,
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = heroTextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable(onClick = onOpenSettings),
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        val expiryLabel = formatPortalExpiry(activePortal, strings.unlimited, strings.unknown)
-                        val expired = isPortalExpired(activePortal.expiryDate)
-                        val expiringSoon = isPortalExpiringSoon(activePortal.expiryDate)
-                        val isUnknown = activePortal.expiryDate.isBlank()
-                        val expiryColor = when {
-                            expired -> Color(0xFFFB7185)
-                            expiringSoon -> RatingAmber
-                            isUnknown -> heroTextSecondary
-                            else -> Color(0xFF34D399)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = heroBg.copy(alpha = 0.74f),
-                            border = BorderStroke(1.dp, heroBorder),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = if (expired) "${strings.expired}: $expiryLabel" else strings.expiresOn(expiryLabel),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = MonoFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = expiryColor,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (activePortal.maxConnections.isNotBlank()) {
-                                    Text(
-                                        text = strings.maxConnections("${activePortal.activeConnections.ifBlank { "0" }}/${activePortal.maxConnections}"),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
-                                        color = heroTextSecondary,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Text(
-                                text = strings.channelsCount(liveCount),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF38BDF8),
-                            )
-                            Text(
-                                text = strings.moviesCount(movieCount),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFFA5B4FC),
-                            )
-                            Text(
-                                text = strings.seriesCount(seriesCount),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = CatchupTeal,
-                            )
-                        }
-                    }
+                PortalTypeBadge(type = portal.type)
+                if (isActive) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = strings.active,
+                        tint = OnlineEmerald,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
             }
+            Text(
+                text = portal.name,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = portalPrimaryCode(portal, revealSensitive = false),
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                color = TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            QualityBadge(
+                label = badgeText,
+                containerColor = expiryColor.copy(alpha = 0.14f),
+                contentColor = expiryColor,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FormatSupportStrip() {
+    val tags = listOf(
+        "SD" to Color(0xFF94A3B8),
+        "HD" to Color(0xFF38BDF8),
+        "FHD 1080p" to Color(0xFF818CF8),
+        "4K UHD" to RatingAmber,
+        "HEVC/H.265" to OnlineEmerald,
+        "HLS • TS • MKV" to CatchupTeal,
+        "MPV + EXO" to Color(0xFFF43F5E),
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        tags.forEach { (label, color) ->
+            QualityBadge(
+                label = label,
+                containerColor = color.copy(alpha = 0.12f),
+                contentColor = color,
+            )
         }
     }
 }
@@ -669,7 +1118,7 @@ private fun SourceQuickCard(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
         color = ObsidianSurfaceElevated,
-        border = BorderStroke(1.dp, ObsidianBorder),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.3f)),
         modifier = modifier.tvFocusable(shape = RoundedCornerShape(18.dp)),
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
@@ -702,115 +1151,6 @@ private fun SourceQuickCard(
                 color = TextSecondary,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun SectionTileCard(
-    icon: ImageVector,
-    title: String,
-    countLabel: String,
-    accent: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(18.dp),
-        color = ObsidianSurfaceElevated,
-        border = BorderStroke(1.dp, ObsidianBorder),
-        modifier = modifier.tvFocusable(shape = RoundedCornerShape(18.dp)),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(accent.copy(alpha = 0.18f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = title,
-                    tint = accent,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = TextPrimary,
-                    maxLines = 1,
-                )
-                Text(
-                    text = countLabel,
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFamily),
-                    color = accent,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun QuickStreamBanner(onClick: () -> Unit) {
-    val strings = LocalAppStrings.current
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(18.dp),
-        color = ObsidianSurfaceElevated.copy(alpha = 0.85f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .tvFocusable(shape = RoundedCornerShape(18.dp))
-            .testTag("quick_stream_banner"),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(24.dp),
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = strings.quickStreamTitle,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = TextPrimary,
-                )
-                Text(
-                    text = strings.quickStreamSubtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary,
-                )
-            }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                contentDescription = null,
-                tint = TextTertiary,
             )
         }
     }

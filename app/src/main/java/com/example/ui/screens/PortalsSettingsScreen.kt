@@ -65,8 +65,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,8 +88,11 @@ import com.example.ui.components.PinDialog
 import com.example.ui.components.PortalTypeBadge
 import com.example.ui.components.QualityBadge
 import com.example.ui.components.formatPortalExpiry
+import com.example.ui.components.formatRemainingDaysLabel
 import com.example.ui.components.isPortalExpired
 import com.example.ui.components.isPortalExpiringSoon
+import com.example.ui.components.portalHostDisplay
+import com.example.ui.components.portalPrimaryCode
 import com.example.ui.theme.AccentTheme
 import com.example.ui.theme.ErrorRose
 import com.example.ui.theme.MonoFamily
@@ -920,6 +927,9 @@ private fun PortalItemCard(
     onDelete: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
+    val clipboard = LocalClipboardManager.current
+    var revealCode by remember(portal.id) { mutableStateOf(false) }
+
     Surface(
         onClick = onSelect,
         shape = RoundedCornerShape(18.dp),
@@ -954,17 +964,70 @@ private fun PortalItemCard(
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = if (portal.type == PortalType.M3U_FILE) {
-                    portal.localFileUri.substringAfterLast('/')
-                } else {
-                    portal.serverUrl
-                },
+                text = portalHostDisplay(portal),
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
                 color = TextTertiary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (portal.type == PortalType.STALKER || portal.type == PortalType.XTREAM) {
+                Spacer(Modifier.height(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = ObsidianBg,
+                    border = BorderStroke(0.8.dp, ObsidianBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (portal.type == PortalType.STALKER) "MAC: " else "USER: ",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                            color = TextTertiary,
+                        )
+                        Text(
+                            text = portalPrimaryCode(portal, revealSensitive = revealCode),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = MonoFamily,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = { revealCode = !revealCode }) {
+                            Icon(
+                                imageVector = if (revealCode) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (revealCode) "Hide code" else "Show code",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                val value = if (portal.type == PortalType.STALKER) portal.macAddress else portal.username
+                                if (value.isNotBlank()) clipboard.setText(AnnotatedString(value))
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy server code",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
             val expiryLabel = formatPortalExpiry(portal, strings.unlimited, strings.unknown)
+            val daysLabel = remember(portal.expiryDate, isKurdish) {
+                formatRemainingDaysLabel(portal.expiryDate, isKurdish)
+            }
             val expired = isPortalExpired(portal.expiryDate)
             val expiringSoon = isPortalExpiringSoon(portal.expiryDate)
             val isUnknown = portal.expiryDate.isBlank()
@@ -976,7 +1039,9 @@ private fun PortalItemCard(
             }
             Spacer(Modifier.height(6.dp))
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -985,6 +1050,13 @@ private fun PortalItemCard(
                     containerColor = expiryColor.copy(alpha = 0.14f),
                     contentColor = expiryColor,
                 )
+                daysLabel?.let { dLabel ->
+                    QualityBadge(
+                        label = dLabel,
+                        containerColor = expiryColor.copy(alpha = 0.22f),
+                        contentColor = expiryColor,
+                    )
+                }
                 if (portal.maxConnections.isNotBlank()) {
                     Text(
                         text = strings.maxConnections("${portal.activeConnections.ifBlank { "0" }}/${portal.maxConnections}"),

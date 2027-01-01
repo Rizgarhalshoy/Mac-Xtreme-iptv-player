@@ -16,6 +16,18 @@ val VazirmatnFamily = FontFamily(
     Font(R.font.vazirmatn, FontWeight.Bold),
 )
 
+// Pacifico decorative script for the animated Kurdish signature banner
+val PacificoFamily = FontFamily(
+    Font(R.font.pacifico, FontWeight.Normal),
+)
+
+// Outfit geometric display font for Smarters-Pro-style dashboard tiles & counters
+val OutfitFamily = FontFamily(
+    Font(R.font.outfit, FontWeight.Medium),
+    Font(R.font.outfit, FontWeight.SemiBold),
+    Font(R.font.outfit, FontWeight.Bold),
+)
+
 // JetBrains Mono for MAC addresses, URLs, clocks, bitrates, and EPG timestamps
 val MonoFamily = FontFamily(
     Font(R.font.jetbrains_mono, FontWeight.Normal),
