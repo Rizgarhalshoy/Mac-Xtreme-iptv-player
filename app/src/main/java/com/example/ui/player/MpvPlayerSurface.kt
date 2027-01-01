@@ -94,7 +94,7 @@ class MpvPlayerController(internal val mpv: MPVLib) {
 
     fun applyDecoderMode(decoderMode: DecoderMode) {
         val hwdec = when (decoderMode) {
-            DecoderMode.HW_PLUS -> "mediacodec-copy,mediacodec,auto-safe"
+            DecoderMode.HW_PLUS -> "mediacodec,mediacodec-copy,auto-safe"
             DecoderMode.HW -> "mediacodec,auto-safe"
             DecoderMode.SW -> "no"
         }
@@ -125,6 +125,7 @@ fun MpvPlayerSurface(
     onTracksUpdated: (audio: List<PlayerTrackOption>, subtitles: List<PlayerTrackOption>) -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onFpsChanged: (Double) -> Unit = {},
 ) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -133,6 +134,7 @@ fun MpvPlayerSurface(
     val latestBuffering by rememberUpdatedState(onBufferingChanged)
     val latestFrameReady by rememberUpdatedState(onVideoFrameReady)
     val latestResolution by rememberUpdatedState(onResolutionChanged)
+    val latestFps by rememberUpdatedState(onFpsChanged)
     val latestTime by rememberUpdatedState(onTimeChanged)
     val latestTracks by rememberUpdatedState(onTracksUpdated)
     val latestError by rememberUpdatedState(onError)
@@ -147,17 +149,23 @@ fun MpvPlayerSurface(
             val mpv = MPVLib.create(context.applicationContext)
                 ?: error("MPVLib returned null during initialization")
             val hwdec = when (decoderMode) {
-                DecoderMode.HW_PLUS -> "mediacodec-copy,mediacodec,auto-safe"
+                DecoderMode.HW_PLUS -> "mediacodec,mediacodec-copy,auto-safe"
                 DecoderMode.HW -> "mediacodec,auto-safe"
                 DecoderMode.SW -> "no"
             }
             val cacheBytes = when (bufferProfile) {
                 BufferProfile.LOW_LATENCY -> 24 * 1024 * 1024
-                BufferProfile.NORMAL -> 48 * 1024 * 1024
-                BufferProfile.STABLE -> 96 * 1024 * 1024
-                BufferProfile.ULTRA_4K -> 150 * 1024 * 1024
+                BufferProfile.NORMAL -> 64 * 1024 * 1024
+                BufferProfile.STABLE -> 128 * 1024 * 1024
+                BufferProfile.ULTRA_4K -> 220 * 1024 * 1024
             }
-            // Video output & HEVC/H.265 acceleration
+            val readaheadSecs = when (bufferProfile) {
+                BufferProfile.LOW_LATENCY -> "8"
+                BufferProfile.NORMAL -> "20"
+                BufferProfile.STABLE -> "40"
+                BufferProfile.ULTRA_4K -> "60"
+            }
+            // Universal video output: lowest-res legacy formats up to 4K 120fps HDR / HEVC / AV1
             mpv.setOptionString("vo", "gpu")
             mpv.setOptionString("gpu-context", "android")
             mpv.setOptionString("opengl-es", "yes")
@@ -166,24 +174,46 @@ fun MpvPlayerSurface(
             mpv.setOptionString("vd-lavc-threads", "0")
             mpv.setOptionString("vd-lavc-fast", "yes")
             mpv.setOptionString("vd-lavc-skiploopfilter", "nonref")
-            mpv.setOptionString("ao", "audiotrack,opensles")
+            mpv.setOptionString("video-sync", "audio")
+            mpv.setOptionString("framedrop", "vo")
             mpv.setOptionString("profile", "fast")
+            // HDR10 / HLG / Dolby-compatible tone mapping safe across low-end & flagship GPUs
+            mpv.setOptionString("target-colorspace-hint", "yes")
+            mpv.setOptionString("tone-mapping", "auto")
+            mpv.setOptionString("hdr-compute-peak", "no")
+            mpv.setOptionString("dither-depth", "auto")
+            // Audio engine (PCM, AC3, EAC3, DTS, AAC, MP3, Opus, Vorbis, FLAC)
+            mpv.setOptionString("ao", "audiotrack,opensles")
+            mpv.setOptionString("audio-buffer", "0.2")
+            mpv.setOptionString("audio-pitch-correction", "yes")
             mpv.setOptionString("force-window", "yes")
             mpv.setOptionString("keep-open", "no")
             mpv.setOptionString("ytdl", "no")
             mpv.setOptionString("subs-fallback", "yes")
-            // IPTV live streaming & cache resilience
+            mpv.setOptionString("sub-auto", "fuzzy")
+            mpv.setOptionString("sub-fix-timing", "yes")
+            mpv.setOptionString("blend-subtitles", "no")
+            // Streaming resilience: MPEG-TS, HLS, DASH, RTSP/TCP, RTMP, FLV, AVI, MKV, MP4, WebM, MMS, UDP
             mpv.setOptionString("cache", "yes")
+            mpv.setOptionString("cache-pause", "yes")
+            mpv.setOptionString("cache-pause-wait", "1")
+            mpv.setOptionString("cache-on-disk", "no")
+            mpv.setOptionString("demuxer-readahead-secs", readaheadSecs)
             mpv.setOptionString("demuxer-max-bytes", "$cacheBytes")
             mpv.setOptionString("demuxer-max-back-bytes", "${cacheBytes / 2}")
-            mpv.setOptionString("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
-            mpv.setOptionString("network-timeout", "15")
+            mpv.setOptionString("demuxer-lavf-probesize", "1000000")
+            mpv.setOptionString("demuxer-lavf-analyzeduration", "1.5")
+            mpv.setOptionString("demuxer-lavf-o", "fflags=+genpts+discardcorrupt+igndts,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+            mpv.setOptionString("hls-bitrate", "max")
+            mpv.setOptionString("rtsp-transport", "tcp")
+            mpv.setOptionString("network-timeout", "18")
             mpv.init()
             mpv.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             mpv.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             mpv.observeProperty("core-idle", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             mpv.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             mpv.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+            mpv.observeProperty("container-fps", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             mpv.observeProperty("video-params/w", MPVLib.MpvFormat.MPV_FORMAT_INT64)
             mpv.observeProperty("video-params/h", MPVLib.MpvFormat.MPV_FORMAT_INT64)
             mpv.requestLogMessages("error")
@@ -359,6 +389,11 @@ fun MpvPlayerSurface(
                             lastDurMs = (value * 1000.0).toLong().coerceAtLeast(0L)
                             latestTime(lastPosMs, lastDurMs)
                         }
+                        "container-fps" -> {
+                            if (value in 1.0..240.0) {
+                                latestFps(value)
+                            }
+                        }
                     }
                 }
             }
@@ -386,6 +421,8 @@ fun MpvPlayerSurface(
         val isLoopbackProxy = cleanUrl.startsWith("http://127.0.0.1:", ignoreCase = true)
 
         runCatching {
+            // Always clear previous list safely using change-list (avoids comma-splitting bugs in cookies/headers)
+            runCatching { mpv.command(arrayOf("change-list", "http-header-fields", "clr", "")) }
             if (!isLoopbackProxy) {
                 val ua = userAgentOverride?.takeIf { it.isNotBlank() }
                     ?: headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
@@ -393,11 +430,9 @@ fun MpvPlayerSurface(
                 mpv.setPropertyString("user-agent", ua)
 
                 val referer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-                if (!referer.isNullOrBlank()) {
-                    mpv.setPropertyString("referrer", referer)
-                }
+                mpv.setPropertyString("referrer", referer.orEmpty())
 
-                val extraHeaders = headers.entries
+                headers.entries
                     .filterNot { (k, v) ->
                         v.isBlank() ||
                             k.equals("User-Agent", true) ||
@@ -405,10 +440,12 @@ fun MpvPlayerSurface(
                             k.equals("Connection", true) ||
                             k.equals("Accept-Encoding", true)
                     }
-                    .joinToString(",") { (k, v) -> "$k: $v" }
-                mpv.setPropertyString("http-header-fields", extraHeaders)
+                    .forEach { (k, v) ->
+                        runCatching {
+                            mpv.command(arrayOf("change-list", "http-header-fields", "append", "$k: $v"))
+                        }
+                    }
             } else {
-                mpv.setPropertyString("http-header-fields", "")
                 mpv.setPropertyString("referrer", "")
             }
 

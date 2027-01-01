@@ -114,7 +114,9 @@ object StreamPlayerEngine {
                 clean.contains("type=m3u_plus") ->
                 StreamFormatHint.MPEG_TS
             pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mkv") || pathOnly.endsWith(".avi") ||
-                pathOnly.endsWith(".mov") || pathOnly.endsWith(".webm") ->
+                pathOnly.endsWith(".mov") || pathOnly.endsWith(".webm") || pathOnly.endsWith(".m4v") ||
+                pathOnly.endsWith(".flv") || pathOnly.endsWith(".wmv") || pathOnly.endsWith(".mpg") ||
+                pathOnly.endsWith(".mpeg") || pathOnly.endsWith(".3gp") || pathOnly.endsWith(".ogv") ->
                 StreamFormatHint.PROGRESSIVE
             isLive -> StreamFormatHint.AUTO
             else -> StreamFormatHint.AUTO
@@ -245,8 +247,8 @@ object StreamPlayerEngine {
 
         val trackSelector = DefaultTrackSelector(context).apply {
             parameters = buildUponParameters()
-                .setMaxVideoSize(4096, 2160)
-                .setMaxVideoFrameRate(60)
+                .setMaxVideoSize(8192, 4320)
+                .setMaxVideoFrameRate(120)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)
                 .setAllowVideoNonSeamlessAdaptiveness(true)
                 .setAllowAudioMixedMimeTypeAdaptiveness(true)
@@ -256,7 +258,12 @@ object StreamPlayerEngine {
                 .build()
         }
 
-        val headers = sanitizeHeaders(baseHeaders, attempt.userAgent)
+        val isLoopback = attempt.url.startsWith("http://127.0.0.1:", ignoreCase = true)
+        val headers = if (isLoopback) {
+            mapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*")
+        } else {
+            sanitizeHeaders(baseHeaders, attempt.userAgent)
+        }
 
         val dataSourceFactory: DataSource.Factory = if (attempt.useLegacyHttpStack) {
             DefaultHttpDataSource.Factory()
@@ -359,6 +366,7 @@ object StreamPlayerEngine {
                 403 -> "HTTP 403 — Access denied (IP/User-Agent blocked or token expired)"
                 404 -> "HTTP 404 — Channel stream offline or link expired"
                 456, 458 -> "HTTP ${cause.responseCode} — Provider session limit or geo-block"
+                in 520..526 -> "Cloudflare/Origin HTTP ${cause.responseCode} — Server rejected stream request"
                 in 500..599 -> "HTTP ${cause.responseCode} — Server error"
                 else -> "HTTP ${cause.responseCode} — ${error.errorCodeName}"
             }

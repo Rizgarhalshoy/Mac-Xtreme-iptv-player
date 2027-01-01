@@ -529,6 +529,7 @@ class MainViewModel(
                         streamUrl = request.streamUrl,
                     ),
                     preferences.value.userAgent,
+                    forceRefresh = true,
                 )
             }.getOrNull()
             if (!freshUrl.isNullOrBlank()) {

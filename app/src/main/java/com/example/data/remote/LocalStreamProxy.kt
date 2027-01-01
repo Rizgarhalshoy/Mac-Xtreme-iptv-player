@@ -125,9 +125,20 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         val pathOnly = lower.substringBefore('?').substringBefore('#')
         val ext = when {
             pathOnly.endsWith(".m3u8") || lower.contains("output=m3u8") || lower.contains("extension=m3u8") -> "m3u8"
-            pathOnly.endsWith(".mpd") -> "mpd"
-            pathOnly.endsWith(".mp4") -> "mp4"
+            pathOnly.endsWith(".mpd") || lower.contains("format=mpd") -> "mpd"
+            pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m4v") -> "mp4"
             pathOnly.endsWith(".mkv") -> "mkv"
+            pathOnly.endsWith(".webm") -> "webm"
+            pathOnly.endsWith(".flv") -> "flv"
+            pathOnly.endsWith(".avi") -> "avi"
+            pathOnly.endsWith(".mov") -> "mov"
+            pathOnly.endsWith(".wmv") || pathOnly.endsWith(".asf") -> "wmv"
+            pathOnly.endsWith(".mpg") || pathOnly.endsWith(".mpeg") || pathOnly.endsWith(".vob") -> "mpg"
+            pathOnly.endsWith(".3gp") -> "3gp"
+            pathOnly.endsWith(".aac") -> "aac"
+            pathOnly.endsWith(".mp3") -> "mp3"
+            pathOnly.endsWith(".flac") -> "flac"
+            pathOnly.endsWith(".ogg") || pathOnly.endsWith(".ogv") -> "ogg"
             else -> "ts"
         }
         return "http://127.0.0.1:$activePort/s/$id.$ext"
@@ -181,7 +192,10 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
 
             val rangeHeader = clientHeaders.entries.firstOrNull { it.key.equals("Range", true) }?.value
             val isLikelyVod = target.url.substringBefore('?').lowercase(Locale.US).let {
-                it.endsWith(".mp4") || it.endsWith(".mkv") || it.endsWith(".avi") || it.endsWith(".mov")
+                it.endsWith(".mp4") || it.endsWith(".mkv") || it.endsWith(".avi") ||
+                    it.endsWith(".mov") || it.endsWith(".webm") || it.endsWith(".m4v") ||
+                    it.endsWith(".wmv") || it.endsWith(".mpg") || it.endsWith(".mpeg") ||
+                    it.endsWith(".3gp") || it.endsWith(".flv")
             }
 
             val upstream = runCatching {
@@ -259,8 +273,9 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     .take(110)
             }.getOrDefault("")
             val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
+            val cfHint = if (code in 520..526) "Cloudflare/Origin " else ""
             val detail = buildString {
-                append("HTTP $code")
+                append("${cfHint}HTTP $code")
                 if (host.isNotBlank()) append(" ($host)")
                 if (snippet.isNotBlank() && !snippet.equals("null", true)) append(": $snippet")
             }
@@ -331,7 +346,26 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         }
 
         val resolvedContentType = when {
-            contentType.isBlank() || contentType.equals("application/octet-stream", true) -> "video/mp2t"
+            contentType.isBlank() || contentType.equals("application/octet-stream", true) -> {
+                val p = finalUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+                when {
+                    p.endsWith(".mp4") || p.endsWith(".m4v") -> "video/mp4"
+                    p.endsWith(".mkv") -> "video/x-matroska"
+                    p.endsWith(".webm") -> "video/webm"
+                    p.endsWith(".flv") -> "video/x-flv"
+                    p.endsWith(".avi") -> "video/x-msvideo"
+                    p.endsWith(".mov") -> "video/quicktime"
+                    p.endsWith(".wmv") || p.endsWith(".asf") -> "video/x-ms-wmv"
+                    p.endsWith(".mpg") || p.endsWith(".mpeg") || p.endsWith(".vob") -> "video/mpeg"
+                    p.endsWith(".3gp") -> "video/3gpp"
+                    p.endsWith(".mpd") -> "application/dash+xml"
+                    p.endsWith(".aac") -> "audio/aac"
+                    p.endsWith(".mp3") -> "audio/mpeg"
+                    p.endsWith(".flac") -> "audio/flac"
+                    p.endsWith(".ogg") -> "audio/ogg"
+                    else -> "video/mp2t"
+                }
+            }
             else -> contentType
         }
         val headerStr = buildString {
@@ -371,18 +405,37 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         val origUa = cleanedBase.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
             ?: "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
 
+        // Drops Authorization & X-User-Agent (many Stalker/Cloudflare media servers throw HTTP 520 on them)
+        val noAuthOrXua = linkedMapOf<String, String>().apply {
+            cleanedBase.forEach { (k, v) ->
+                if (!k.equals("Authorization", true) && !k.equals("X-User-Agent", true)) {
+                    put(k, v)
+                }
+            }
+        }
+
         val cookieOnly = linkedMapOf<String, String>("User-Agent" to origUa, "Accept" to "*/*").apply {
             cleanedBase.entries.firstOrNull { it.key.equals("Cookie", true) }?.let { put("Cookie", it.value) }
             cleanedBase.entries.firstOrNull { it.key.equals("Referer", true) }?.let { put("Referer", it.value) }
         }
 
-        val vlcMinimal = linkedMapOf(
+        val uaOnly = linkedMapOf(
+            "User-Agent" to origUa,
+            "Accept" to "*/*",
+        )
+
+        val vlcKeepAlive = linkedMapOf(
             "User-Agent" to "VLC/3.0.20 LibVLC/3.0.20",
             "Accept" to "*/*",
         )
 
+        val mpvClean = linkedMapOf(
+            "User-Agent" to "mpv 0.39.0",
+            "Accept" to "*/*",
+        )
+
         val ffmpegMinimal = linkedMapOf(
-            "User-Agent" to "Lavf/60.16.100",
+            "User-Agent" to "Lavf/61.7.100",
             "Accept" to "*/*",
         )
 
@@ -391,12 +444,21 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             "Accept" to "*/*",
         )
 
+        val chromeClean = linkedMapOf(
+            "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+            "Accept" to "*/*",
+        )
+
         return listOf(
-            RequestProfile("full", cleanedBase, sendRange = isLikelyVod, useConnectionClose = true),
+            RequestProfile("full", cleanedBase, sendRange = isLikelyVod, useConnectionClose = false),
+            RequestProfile("no_auth_xua", noAuthOrXua, sendRange = isLikelyVod, useConnectionClose = false),
             RequestProfile("cookie_only", cookieOnly, sendRange = false, useConnectionClose = true),
-            RequestProfile("vlc_clean", vlcMinimal, sendRange = false, useConnectionClose = true),
+            RequestProfile("ua_only", uaOnly, sendRange = false, useConnectionClose = false),
+            RequestProfile("vlc_keepalive", vlcKeepAlive, sendRange = false, useConnectionClose = false),
+            RequestProfile("mpv_clean", mpvClean, sendRange = false, useConnectionClose = true),
             RequestProfile("ffmpeg_clean", ffmpegMinimal, sendRange = false, useConnectionClose = true),
             RequestProfile("smarters_clean", smartersMinimal, sendRange = false, useConnectionClose = true),
+            RequestProfile("chrome_clean", chromeClean, sendRange = false, useConnectionClose = false),
         )
     }
 
@@ -420,12 +482,16 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     rangeHeader = if (profile.sendRange) rangeHeader else null,
                     method = method,
                     useConnectionClose = profile.useConnectionClose,
+                    dropCookieOnRedirect = profile.label != "full" && profile.label != "cookie_only",
                 )
                 if (resp.isSuccessful) {
                     lastHttpResp?.close()
                     return UpstreamResult.OkHttpResp(resp, finalUrl)
                 }
-                val retryableHttp = resp.code in setOf(400, 403, 406, 408, 421, 502, 503)
+                val retryableHttp = resp.code in setOf(
+                    400, 401, 403, 406, 408, 421, 456, 458,
+                    500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526,
+                )
                 lastHttpResp?.close()
                 lastHttpResp = resp
                 lastHttpUrl = finalUrl
@@ -472,6 +538,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         rangeHeader: String?,
         method: String,
         useConnectionClose: Boolean,
+        dropCookieOnRedirect: Boolean = false,
     ): Pair<okhttp3.Response, String> {
         var currentUrl = startUrl
         val startHost = startUrl.toHttpUrlOrNull()?.host.orEmpty()
@@ -481,11 +548,15 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             if (method == "HEAD") reqBuilder.head() else reqBuilder.get()
 
             val currentHost = currentUrl.toHttpUrlOrNull()?.host.orEmpty()
+            val crossHost = !currentHost.equals(startHost, true)
             headers.forEach { (k, v) ->
                 if (v.isBlank() || k.equals("Connection", true) || k.equals("Accept-Encoding", true)) return@forEach
-                // Drop Bearer Authorization & X-User-Agent when hopping to a different CDN host
-                if (!currentHost.equals(startHost, true) &&
-                    (k.equals("Authorization", true) || k.equals("X-User-Agent", true))
+                // Drop portal-specific auth headers when hopping to a different CDN host
+                if (crossHost && (k.equals("Authorization", true) || k.equals("X-User-Agent", true))) {
+                    return@forEach
+                }
+                if (crossHost && dropCookieOnRedirect &&
+                    (k.equals("Cookie", true) || k.equals("Referer", true))
                 ) {
                     return@forEach
                 }

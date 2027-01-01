@@ -195,24 +195,46 @@ fun PlayerScreen(
     var attemptIndex by remember(request.streamUrl, activeEngine) { mutableIntStateOf(0) }
     var recoveryLabel by remember(request.streamUrl) { mutableStateOf<String?>(null) }
     var resolutionBadge by remember(request.streamUrl) { mutableStateOf<String?>(null) }
+    var videoWidth by remember(request.streamUrl) { mutableIntStateOf(0) }
+    var videoHeight by remember(request.streamUrl) { mutableIntStateOf(0) }
+    var videoFps by remember(request.streamUrl) { mutableIntStateOf(0) }
     var behindLiveRetries by remember(request.streamUrl) { mutableIntStateOf(0) }
+    var hasAutoRefreshedStalkerLink by remember(request.streamItemId) { mutableStateOf(false) }
 
     val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
     val activeStreamUrl = currentAttempt.url
     var bypassProxyForMpv by remember(request.streamUrl, reloadNonce) { mutableStateOf(false) }
+    var bypassProxyForExo by remember(request.streamUrl, reloadNonce) { mutableStateOf(false) }
     var mpvPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce, bypassProxyForMpv) {
         mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForMpv) currentAttempt.url else null)
     }
-    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine, bypassProxyForMpv) {
-        if (activeEngine != ActiveEngine.MPV) return@LaunchedEffect
+    var exoPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, reloadNonce, bypassProxyForExo) {
+        mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForExo) currentAttempt.url else null)
+    }
+    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, reloadNonce, activeEngine, bypassProxyForMpv, bypassProxyForExo) {
         val proxy = localStreamProxy
-        if (proxy == null || bypassProxyForMpv) {
-            mpvPlayableUrl = currentAttempt.url
-            return@LaunchedEffect
-        }
         val headers = StreamPlayerEngine.sanitizeHeaders(request.headers, currentAttempt.userAgent)
-        mpvPlayableUrl = withContext(Dispatchers.IO) {
-            proxy.register(currentAttempt.url, headers)
+        when (activeEngine) {
+            ActiveEngine.MPV -> {
+                if (proxy == null || bypassProxyForMpv) {
+                    mpvPlayableUrl = currentAttempt.url
+                } else {
+                    mpvPlayableUrl = withContext(Dispatchers.IO) {
+                        proxy.register(currentAttempt.url, headers)
+                    }
+                }
+            }
+            ActiveEngine.EXO -> {
+                val isHttp = currentAttempt.url.startsWith("http://", true) ||
+                    currentAttempt.url.startsWith("https://", true)
+                if (proxy == null || bypassProxyForExo || !isHttp) {
+                    exoPlayableUrl = currentAttempt.url
+                } else {
+                    exoPlayableUrl = withContext(Dispatchers.IO) {
+                        proxy.register(currentAttempt.url, headers)
+                    }
+                }
+            }
         }
     }
     var lastSpecificError by remember(request.streamUrl) { mutableStateOf<String?>(null) }
@@ -242,13 +264,17 @@ fun PlayerScreen(
         }
     }
 
-    fun formatResolution(w: Int, h: Int): String? = when {
-        w >= 3800 || h >= 2100 -> "4K UHD"
-        w >= 2500 || h >= 1400 -> "2K"
-        w >= 1900 || h >= 1000 -> "FHD"
-        w >= 1200 || h >= 700 -> "HD"
-        h > 0 -> "${h}p"
-        else -> null
+    fun formatResolution(w: Int, h: Int, fps: Int = 0): String? {
+        val res = when {
+            w >= 7600 || h >= 4200 -> "8K"
+            w >= 3800 || h >= 2100 -> "4K UHD"
+            w >= 2500 || h >= 1400 -> "2K"
+            w >= 1900 || h >= 1000 -> "FHD"
+            w >= 1200 || h >= 700 -> "HD"
+            h > 0 -> "${h}p"
+            else -> return null
+        }
+        return if (fps >= 45) "$res • ${fps}fps" else res
     }
 
     fun togglePlayPause() {
@@ -283,11 +309,9 @@ fun PlayerScreen(
     }
 
     fun handleEngineError(errorMessage: String) {
-        val proxyErr = if (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv) {
-            localStreamProxy?.lastUpstreamError
-        } else {
-            null
-        }
+        val isProxied = (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv) ||
+            (activeEngine == ActiveEngine.EXO && !bypassProxyForExo)
+        val proxyErr = if (isProxied) localStreamProxy?.lastUpstreamError else null
         val detailedMessage = when {
             !proxyErr.isNullOrBlank() -> proxyErr
             !errorMessage.contains("could not open or decode", ignoreCase = true) -> errorMessage
@@ -298,7 +322,7 @@ fun PlayerScreen(
             lastSpecificError = detailedMessage
         }
 
-        // If the local proxy hit SocketException / Connection reset / EOF, try mpv directly!
+        // If the local proxy hit SocketException / Connection reset / EOF, bypass proxy once!
         val isResetOrProxyFailure = detailedMessage.contains("Connection reset", ignoreCase = true) ||
             detailedMessage.contains("SocketException", ignoreCase = true) ||
             detailedMessage.contains("EOFException", ignoreCase = true) ||
@@ -312,10 +336,33 @@ fun PlayerScreen(
             recoveryLabel = "Direct mpv"
             return
         }
+        if (activeEngine == ActiveEngine.EXO && !bypassProxyForExo && localStreamProxy != null && isResetOrProxyFailure) {
+            localStreamProxy.clearLastError()
+            bypassProxyForExo = true
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = "Direct Exo"
+            return
+        }
+
+        // Auto-refresh stale Stalker play_token/create_link once on HTTP 520-526 / 403 / 401 / 456 / 458
+        val isServerOrTokenError = listOf("520", "521", "522", "523", "524", "525", "526", "403", "401", "456", "458", "token")
+            .any { detailedMessage.contains(it, ignoreCase = true) }
+        val isTokenizedStalker = request.cmd.isNotBlank() && StreamPlayerEngine.requiresCookieHeader(request.headers)
+        if (isTokenizedStalker && isServerOrTokenError && !hasAutoRefreshedStalkerLink && onRefreshStreamLink != null) {
+            hasAutoRefreshedStalkerLink = true
+            localStreamProxy?.clearLastError()
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = "Refreshing token..."
+            onRefreshStreamLink.invoke()
+            return
+        }
 
         val nextIdx = attemptIndex + 1
-        // On Stalker one-time token URLs, don't waste 5 retries burning a dead link — switch engine fast!
-        val isTokenizedStalker = request.cmd.isNotBlank() && StreamPlayerEngine.requiresCookieHeader(request.headers)
+        // On Stalker one-time token URLs, don't waste retries burning a dead link — switch engine fast!
         if (!isTokenizedStalker && nextIdx < recoveryAttempts.size) {
             val nextAttempt = recoveryAttempts[nextIdx]
             if (activeEngine == ActiveEngine.MPV && nextAttempt.useLegacyHttpStack && nextIdx + 1 < recoveryAttempts.size) {
@@ -510,7 +557,16 @@ fun PlayerScreen(
                             isBuffering = false
                         },
                         onResolutionChanged = { w, h ->
-                            resolutionBadge = formatResolution(w, h)
+                            videoWidth = w
+                            videoHeight = h
+                            resolutionBadge = formatResolution(w, h, videoFps)
+                        },
+                        onFpsChanged = { fps ->
+                            val rounded = kotlin.math.round(fps).toInt()
+                            if (rounded > 0) {
+                                videoFps = rounded
+                                resolutionBadge = formatResolution(videoWidth, videoHeight, rounded)
+                            }
                         },
                         onTimeChanged = { pos, dur ->
                             positionMs = pos
@@ -526,51 +582,68 @@ fun PlayerScreen(
                 }
             }
 
-            ActiveEngine.EXO -> ExoPlayerSurface(
-                okHttpClient = okHttpClient,
-                bufferProfile = bufferProfile,
-                decoderMode = activeDecoder,
-                aspectRatioMode = aspectMode,
-                useTextureView = useTextureView,
-                attempt = currentAttempt,
-                baseHeaders = request.headers,
-                initialPositionMs = request.initialPositionMs,
-                isLive = request.isLive,
-                reloadKey = reloadNonce,
-                onControllerReady = { exoController = it },
-                onIsPlayingChanged = { isPlaying = it },
-                onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
-                onVideoFrameReady = {
-                    hasRenderedVideoFrame = true
-                    playbackError = null
-                    recoveryLabel = null
-                    behindLiveRetries = 0
-                    isBuffering = false
-                },
-                onResolutionChanged = { w, h ->
-                    resolutionBadge = formatResolution(w, h)
-                },
-                onTimeChanged = { pos, dur ->
-                    positionMs = pos
-                    durationMs = dur
-                },
-                onTracksUpdated = { a, s ->
-                    audioTracks = a
-                    subtitleTracks = s
-                },
-                onBehindLiveWindow = {
-                    if (behindLiveRetries < 3) {
-                        behindLiveRetries++
-                        playbackError = null
-                        isBuffering = true
-                        true
-                    } else {
-                        false
+            ActiveEngine.EXO -> {
+                val resolvedExoUrl = exoPlayableUrl
+                if (resolvedExoUrl != null) {
+                    val proxiedAttempt = remember(currentAttempt, resolvedExoUrl) {
+                        currentAttempt.copy(url = resolvedExoUrl)
                     }
-                },
-                onError = { err -> handleEngineError(StreamPlayerEngine.describePlaybackError(err)) },
-                modifier = Modifier.fillMaxSize(),
-            )
+                    ExoPlayerSurface(
+                        okHttpClient = okHttpClient,
+                        bufferProfile = bufferProfile,
+                        decoderMode = activeDecoder,
+                        aspectRatioMode = aspectMode,
+                        useTextureView = useTextureView,
+                        attempt = proxiedAttempt,
+                        baseHeaders = request.headers,
+                        initialPositionMs = request.initialPositionMs,
+                        isLive = request.isLive,
+                        reloadKey = reloadNonce,
+                        onControllerReady = { exoController = it },
+                        onIsPlayingChanged = { isPlaying = it },
+                        onBufferingChanged = { buf -> if (playbackError == null) isBuffering = buf },
+                        onVideoFrameReady = {
+                            hasRenderedVideoFrame = true
+                            playbackError = null
+                            recoveryLabel = null
+                            behindLiveRetries = 0
+                            isBuffering = false
+                        },
+                        onResolutionChanged = { w, h ->
+                            videoWidth = w
+                            videoHeight = h
+                            resolutionBadge = formatResolution(w, h, videoFps)
+                        },
+                        onFpsChanged = { fps ->
+                            val rounded = kotlin.math.round(fps).toInt()
+                            if (rounded > 0) {
+                                videoFps = rounded
+                                resolutionBadge = formatResolution(videoWidth, videoHeight, rounded)
+                            }
+                        },
+                        onTimeChanged = { pos, dur ->
+                            positionMs = pos
+                            durationMs = dur
+                        },
+                        onTracksUpdated = { a, s ->
+                            audioTracks = a
+                            subtitleTracks = s
+                        },
+                        onBehindLiveWindow = {
+                            if (behindLiveRetries < 3) {
+                                behindLiveRetries++
+                                playbackError = null
+                                isBuffering = true
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        onError = { err -> handleEngineError(StreamPlayerEngine.describePlaybackError(err)) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
         }
 
         // Buffering Indicator with live Engine + Auto-Recovery status

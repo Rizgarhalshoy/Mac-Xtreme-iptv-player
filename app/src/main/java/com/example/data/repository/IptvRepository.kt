@@ -380,6 +380,7 @@ class IptvRepository(
         portal: PortalEntity?,
         item: StreamItemEntity,
         userAgent: String,
+        forceRefresh: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
         if (portal != null && portal.type == PortalType.STALKER && item.cmd.isNotBlank()) {
             return@withContext stalkerClient.createLink(
@@ -387,6 +388,7 @@ class IptvRepository(
                 cmd = item.cmd,
                 contentType = item.contentType,
                 userAgent = userAgent,
+                forceRefresh = forceRefresh,
             )
         }
         item.streamUrl

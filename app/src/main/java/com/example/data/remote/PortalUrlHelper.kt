@@ -352,17 +352,22 @@ object PortalUrlHelper {
      * Also fixes relative paths ("/ch/123") or "localhost" URLs returned by some Stalker panels.
      */
     fun cleanStalkerCmdUrl(rawCmd: String, portalOrigin: String? = null): String {
-        var cleaned = rawCmd.trim()
+        var cleaned = rawCmd
+            .trim()
+            .trim('"', '\'')
+            .replace("\\/", "/")
         // Strip repeated prefixes like "ffmpeg http://..." or "auto ffrt2 http://..."
         var previous: String
         do {
             previous = cleaned
             cleaned = cleaned
-                .replace(Regex("""^(ffmpeg|ffrt\d*|auto|cmd|sol|ext)\s+""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""^(ffmpeg|ffrt\d*|auto|cmd|sol|solution|ext|vlc|gst)\s+""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""^solution=[^\s]+\s+""", RegexOption.IGNORE_CASE), "")
                 .trim()
+                .trim('"', '\'')
         } while (cleaned != previous)
 
-        // Resolve localhost URLs returned by older Ministra/Stalker panels
+        // Resolve localhost / 0.0.0.0 / relative URLs returned by Ministra/Stalker panels
         val origin = portalOrigin?.trimEnd('/')
         if (!origin.isNullOrBlank()) {
             cleaned = when {
@@ -370,10 +375,12 @@ object PortalUrlHelper {
                     origin + cleaned.removePrefix("http://localhost")
                 cleaned.startsWith("http://127.0.0.1/", ignoreCase = true) ->
                     origin + cleaned.removePrefix("http://127.0.0.1")
+                cleaned.startsWith("http://0.0.0.0/", ignoreCase = true) ->
+                    origin + cleaned.removePrefix("http://0.0.0.0")
                 cleaned.startsWith("/") -> "$origin$cleaned"
                 else -> cleaned
             }
         }
-        return cleaned
+        return cleaned.replace(" ", "%20")
     }
 }

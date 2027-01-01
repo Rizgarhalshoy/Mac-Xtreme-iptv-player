@@ -490,6 +490,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         cmd: String,
         contentType: ContentType,
         userAgent: String,
+        forceRefresh: Boolean = false,
     ): String {
         val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
         val fallbackUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd, origin)
@@ -498,12 +499,17 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             ContentType.MOVIE -> "vod"
             ContentType.SERIES -> "vod"
         }
-        val encodedCmd = URLEncoder.encode(cmd, "UTF-8")
-        val queryVariants = listOf(
-            "type=$typeParam&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0",
-            "type=$typeParam&action=create_link&cmd=$encodedCmd&forced_storage=undefined&disable_ad=0",
-            "type=$typeParam&action=create_link&cmd=$encodedCmd",
-        )
+        val encodedCmd = URLEncoder.encode(cmd.trim(), "UTF-8")
+        val queryVariants = buildList {
+            add("type=$typeParam&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0")
+            add("type=$typeParam&action=create_link&cmd=$encodedCmd&forced_storage=undefined&disable_ad=0")
+            add("type=$typeParam&action=create_link&cmd=$encodedCmd")
+            val cleanedOnly = PortalUrlHelper.cleanStalkerCmdUrl(cmd, origin)
+            if (cleanedOnly != cmd.trim() && cleanedOnly.isNotBlank()) {
+                val encClean = URLEncoder.encode(cleanedOnly, "UTF-8")
+                add("type=$typeParam&action=create_link&cmd=$encClean&series=&forced_storage=0&disable_ad=0")
+            }
+        }
 
         suspend fun attemptWithPair(endpoint: String, token: String): String? {
             val epOrigin = PortalUrlHelper.extractOrigin(endpoint) ?: origin
@@ -516,14 +522,26 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                         token = token,
                         userAgent = userAgent,
                     )
-                    val js = parseJsonSafely(body).optJSONObject("js")
-                    val rawResult = js?.optString("cmd", "").orEmpty()
+                    val parsed = parseJsonSafely(body)
+                    val jsObj = parsed.optJSONObject("js")
+                    val rawResult = when {
+                        jsObj != null -> {
+                            listOf("cmd", "url", "stream_url", "link")
+                                .firstNotNullOfOrNull { key -> jsObj.optString(key, "").takeIf { it.isNotBlank() && !it.equals("null", true) } }
+                                .orEmpty()
+                        }
+                        else -> parsed.optString("js", "").takeIf { !it.equals("null", true) }.orEmpty()
+                    }
                     val cleaned = PortalUrlHelper.cleanStalkerCmdUrl(rawResult, epOrigin)
                     if (isPlayableScheme(cleaned)) cleaned else null
                 }.getOrNull()
                 if (!url.isNullOrBlank()) return url
             }
             return null
+        }
+
+        if (forceRefresh) {
+            tokenCache.remove(portal.id)
         }
 
         val cachedEp = endpointCache[portal.id]
