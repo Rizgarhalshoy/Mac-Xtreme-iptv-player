@@ -676,22 +676,38 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         }.distinct().take(3)
 
         val isKnownCfHost = cookieJarRef?.isCloudflareHost(startUrl) == true || hasVerifiedSession
+        val lowerStart = startUrl.lowercase(Locale.US)
+        val hasStalkerCookie = baseHeaders.keys.any { it.equals("Cookie", true) }
+        val isTokenizedStalkerUrl = hasStalkerCookie && (
+            lowerStart.contains("/play/live.php") ||
+                lowerStart.contains("/play/movie.php") ||
+                lowerStart.contains("/play/series.php") ||
+                lowerStart.contains("play_token=")
+            )
 
         // Disciplined 4-profile sequence works on XUI.ONE, Xtream-UI, Flussonic, Ministra & Cloudflare hosts
-        // without triggering Cloudflare 429/520 rate-limit bursts.
+        // without triggering Cloudflare 429/520 rate-limit bursts or burning one-time Stalker play tokens.
         fun buildProfilesForUrl(candidateUrl: String, isPrimaryUrl: Boolean): List<RequestProfile> {
             val isHttps = candidateUrl.startsWith("https://", ignoreCase = true)
             return if (isPrimaryUrl) {
                 buildList {
                     if (browserCfH2 != null) add(browserCfH2)
-                    vlcClean?.let(::add)
-                    fullStb?.let(::add)
-                    if (isHttps && h2Browser != null && browserCfH2 == null) {
-                        add(h2Browser)
-                    } else if (magStb != null) {
-                        add(magStb)
-                    } else if (lavfClean != null) {
-                        add(lavfClean)
+                    if (isTokenizedStalkerUrl) {
+                        // Send authenticated MAC/session cookie FIRST so single-use play_token is never wasted!
+                        fullStb?.let(::add)
+                        magStb?.let(::add)
+                        if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
+                        vlcClean?.let(::add)
+                    } else {
+                        vlcClean?.let(::add)
+                        fullStb?.let(::add)
+                        if (isHttps && h2Browser != null && browserCfH2 == null) {
+                            add(h2Browser)
+                        } else if (magStb != null) {
+                            add(magStb)
+                        } else if (lavfClean != null) {
+                            add(lavfClean)
+                        }
                     }
                     if (isKnownCfHost && isHttps && h2Browser != null && none { it.label == "h2_browser" }) {
                         add(h2Browser)
@@ -700,9 +716,15 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             } else {
                 buildList {
                     if (isHttps && browserCfH2 != null) add(browserCfH2)
-                    if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
-                    vlcClean?.let(::add)
-                    fullStb?.let(::add)
+                    if (isTokenizedStalkerUrl) {
+                        fullStb?.let(::add)
+                        if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
+                        vlcClean?.let(::add)
+                    } else {
+                        if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
+                        vlcClean?.let(::add)
+                        fullStb?.let(::add)
+                    }
                 }.distinctBy { it.label }.take(3).ifEmpty { baseProfiles.take(2) }
             }
         }

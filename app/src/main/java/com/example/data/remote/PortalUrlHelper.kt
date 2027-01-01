@@ -378,13 +378,10 @@ object PortalUrlHelper {
         // Resolve localhost / 0.0.0.0 / relative URLs returned by Ministra/Stalker panels
         val origin = portalOrigin?.trimEnd('/')
         if (!origin.isNullOrBlank()) {
+            val loopbackRegex = Regex("""^https?://(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(/.*)?$""", RegexOption.IGNORE_CASE)
+            val match = loopbackRegex.matchEntire(cleaned)
             cleaned = when {
-                cleaned.startsWith("http://localhost/", ignoreCase = true) ->
-                    origin + cleaned.removePrefix("http://localhost")
-                cleaned.startsWith("http://127.0.0.1/", ignoreCase = true) ->
-                    origin + cleaned.removePrefix("http://127.0.0.1")
-                cleaned.startsWith("http://0.0.0.0/", ignoreCase = true) ->
-                    origin + cleaned.removePrefix("http://0.0.0.0")
+                match != null -> origin + match.groupValues[3].ifBlank { "/" }
                 cleaned.startsWith("/") -> "$origin$cleaned"
                 else -> cleaned
             }

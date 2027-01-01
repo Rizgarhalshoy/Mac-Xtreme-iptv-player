@@ -381,6 +381,7 @@ class IptvRepository(
         item: StreamItemEntity,
         userAgent: String,
         forceRefresh: Boolean = false,
+        seriesEpisodeNumber: Int = 0,
     ): String = withContext(Dispatchers.IO) {
         if (portal != null && portal.type == PortalType.STALKER && item.cmd.isNotBlank()) {
             return@withContext stalkerClient.createLink(
@@ -389,6 +390,7 @@ class IptvRepository(
                 contentType = item.contentType,
                 userAgent = userAgent,
                 forceRefresh = forceRefresh,
+                seriesEpisodeNumber = seriesEpisodeNumber,
             )
         }
         item.streamUrl
@@ -430,6 +432,9 @@ class IptvRepository(
         item: StreamItemEntity,
         userAgent: String,
     ): VodDetailInfo? = withContext(Dispatchers.IO) {
+        if (portal.type == PortalType.STALKER && item.contentType == ContentType.SERIES) {
+            return@withContext stalkerClient.fetchSeriesInfo(portal, item.remoteId, item.cmd, userAgent)
+        }
         if (portal.type != PortalType.XTREAM) return@withContext null
         val detail = if (item.contentType == ContentType.SERIES) {
             xtreamClient.fetchSeriesInfo(portal, item.remoteId, userAgent)

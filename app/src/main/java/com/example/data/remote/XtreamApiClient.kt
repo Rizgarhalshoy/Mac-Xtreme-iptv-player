@@ -48,6 +48,8 @@ data class EpisodeItem(
     val imageUrl: String,
     val streamUrl: String,
     val containerExtension: String,
+    val cmd: String = "",
+    val seriesEpisodeNumber: Int = 0,
 )
 
 data class VodDetailInfo(
@@ -95,7 +97,12 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
     }
 
     private suspend fun getBody(url: String, userAgent: String): String = withContext(Dispatchers.IO) {
-        val uaCandidates = buildUserAgents(userAgent)
+        val jar = okHttpClient.cookieJar as? StalkerCookieJar
+        val verifiedUa = jar?.getVerifiedUserAgent(url)?.takeIf { jar.hasClearanceCookie(url) }
+        val uaCandidates = buildList {
+            if (!verifiedUa.isNullOrBlank()) add(verifiedUa)
+            addAll(buildUserAgents(userAgent))
+        }.distinct()
         var lastError: Throwable? = null
         for (ua in uaCandidates) {
             try {
@@ -105,9 +112,14 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     .header("Accept", "application/json, text/plain, */*")
                     .build()
                 val text = okHttpClient.newCall(req).execute().use { resp ->
+                    val isCfResp = resp.header("Server")?.contains("cloudflare", true) == true ||
+                        !resp.header("CF-RAY").isNullOrBlank() ||
+                        resp.code in 520..526
+                    if (isCfResp) jar?.markCloudflareHost(url)
                     val bodyText = resp.body?.string().orEmpty().removePrefix("\uFEFF").trim()
                     if (!resp.isSuccessful) {
-                        throw IOException("HTTP ${resp.code}")
+                        val prefix = if (isCfResp && resp.code in 520..526) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
+                        throw IOException(prefix)
                     }
                     bodyText
                 }
@@ -116,6 +128,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 }
                 lastError = IllegalStateException(
                     if (text.contains("cloudflare", true) || text.contains("cf-ray", true)) {
+                        jar?.markCloudflareHost(url)
                         "Server blocked by Cloudflare protection"
                     } else if (text.isEmpty()) {
                         "Empty response from server"
@@ -132,9 +145,12 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             } catch (e: Throwable) {
                 lastError = e
                 val msg = e.message.orEmpty()
-                if (!msg.startsWith("HTTP 401") && !msg.startsWith("HTTP 403") &&
-                    !msg.startsWith("HTTP 406") && !msg.startsWith("HTTP 429")
-                ) {
+                if (msg.startsWith("HTTP 429")) throw e
+                val retryable = msg.startsWith("HTTP 401") ||
+                    msg.startsWith("HTTP 403") ||
+                    msg.startsWith("HTTP 406") ||
+                    msg.startsWith("Cloudflare HTTP 52")
+                if (!retryable) {
                     throw e
                 }
             }
@@ -272,12 +288,12 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 }
             }
         }
-        runCatching {
-            val arr = JSONArray(getBody(apiUrl(creds, "get_live_streams"), userAgent))
+        val liveAdded = mutableSetOf<String>()
+        fun appendXtreamLiveArray(arr: JSONArray) {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val streamId = obj.optString("stream_id")
-                if (streamId.isBlank()) continue
+                if (streamId.isBlank() || !liveAdded.add(streamId)) continue
                 val catId = obj.optString("category_id", "0")
                 val title = obj.optString("name", "Channel")
                 val catchup = obj.optInt("tv_archive", 0) == 1
@@ -292,11 +308,22 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     logoUrl = obj.optString("stream_icon", "").takeUnless { it == "null" }.orEmpty(),
                     streamUrl = "${creds.serverUrl}/live/${creds.username}/${creds.password}/$streamId.$liveExt",
                     epgChannelId = obj.optString("epg_channel_id", "").takeUnless { it == "null" }.orEmpty().ifBlank { streamId },
-                    channelNumber = obj.optInt("num", i + 1),
+                    channelNumber = obj.optInt("num", liveAdded.size),
                     hasCatchup = catchup,
                     catchupDays = catchupDays,
                     isFavorite = streamId in favoriteLiveIds,
                 )
+            }
+        }
+        runCatching {
+            appendXtreamLiveArray(JSONArray(getBody(apiUrl(creds, "get_live_streams"), userAgent)))
+        }
+        if (liveAdded.isEmpty() && liveCatNames.isNotEmpty()) {
+            for (catId in liveCatNames.keys) {
+                runCatching {
+                    val body = getBody(apiUrl(creds, "get_live_streams", "&category_id=${URLEncoder.encode(catId, "UTF-8")}"), userAgent)
+                    appendXtreamLiveArray(JSONArray(body))
+                }
             }
         }
 
@@ -319,12 +346,12 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 }
             }
         }
-        runCatching {
-            val arr = JSONArray(getBody(apiUrl(creds, "get_vod_streams"), userAgent))
+        val vodAdded = mutableSetOf<String>()
+        fun appendXtreamVodArray(arr: JSONArray) {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val streamId = obj.optString("stream_id")
-                if (streamId.isBlank()) continue
+                if (streamId.isBlank() || !vodAdded.add(streamId)) continue
                 val catId = obj.optString("category_id", "0")
                 val ext = obj.optString("container_extension", "mp4").takeUnless { it.isBlank() || it == "null" } ?: "mp4"
                 val rating = parseRating(obj.optString("rating", ""), obj.optDouble("rating_5based", 0.0))
@@ -342,6 +369,17 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     addedAt = obj.optString("added", "0").toLongOrNull() ?: 0L,
                     isFavorite = streamId in favoriteMovieIds,
                 )
+            }
+        }
+        runCatching {
+            appendXtreamVodArray(JSONArray(getBody(apiUrl(creds, "get_vod_streams"), userAgent)))
+        }
+        if (vodAdded.isEmpty() && vodCatNames.isNotEmpty()) {
+            for (catId in vodCatNames.keys) {
+                runCatching {
+                    val body = getBody(apiUrl(creds, "get_vod_streams", "&category_id=${URLEncoder.encode(catId, "UTF-8")}"), userAgent)
+                    appendXtreamVodArray(JSONArray(body))
+                }
             }
         }
 
@@ -364,12 +402,12 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 }
             }
         }
-        runCatching {
-            val arr = JSONArray(getBody(apiUrl(creds, "get_series"), userAgent))
+        val seriesAdded = mutableSetOf<String>()
+        fun appendXtreamSeriesArray(arr: JSONArray) {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val seriesId = obj.optString("series_id")
-                if (seriesId.isBlank()) continue
+                if (seriesId.isBlank() || !seriesAdded.add(seriesId)) continue
                 val catId = obj.optString("category_id", "0")
                 val rating = parseRating(obj.optString("rating", ""), obj.optDouble("rating_5based", 0.0))
                 val year = obj.optString("releaseDate", "").takeUnless { it == "null" }.orEmpty().take(4)
@@ -390,6 +428,17 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     addedAt = obj.optString("last_modified", "0").toLongOrNull() ?: 0L,
                     isFavorite = seriesId in favoriteSeriesIds,
                 )
+            }
+        }
+        runCatching {
+            appendXtreamSeriesArray(JSONArray(getBody(apiUrl(creds, "get_series"), userAgent)))
+        }
+        if (seriesAdded.isEmpty() && seriesCatNames.isNotEmpty()) {
+            for (catId in seriesCatNames.keys) {
+                runCatching {
+                    val body = getBody(apiUrl(creds, "get_series", "&category_id=${URLEncoder.encode(catId, "UTF-8")}"), userAgent)
+                    appendXtreamSeriesArray(JSONArray(body))
+                }
             }
         }
 

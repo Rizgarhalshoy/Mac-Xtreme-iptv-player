@@ -408,31 +408,57 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             }
         }
 
-        // Live channels (get_all_channels with fallback to get_ordered_list)
+        val epOrigin = PortalUrlHelper.extractOrigin(endpoint)
+        val isCfHost = (okHttpClient.cookieJar as? StalkerCookieJar)?.isCloudflareHost(endpoint) == true
+
+        // Live channels: try get_all_channels -> paginated genre=* -> per-genre fallback (NO 10-page cap!)
         val liveAdded = mutableSetOf<String>()
-        runCatching {
-            val body = executeRaw(endpoint, portal, "type=itv&action=get_all_channels", token, userAgent)
-            val dataArr = extractDataArray(parseJsonSafely(body))
-            appendLiveChannels(dataArr, portal, genreMap, favoriteLiveIds, liveAdded, streams)
+        for (q in listOf(
+            "type=itv&action=get_all_channels",
+            "type=itv&action=get_all_channels&force_ch_link_check=0",
+        )) {
+            val ok = runCatching {
+                val body = executeRaw(endpoint, portal, q, token, userAgent)
+                val dataArr = extractDataArray(parseJsonSafely(body))
+                appendLiveChannels(dataArr, portal, genreMap, favoriteLiveIds, liveAdded, streams, epOrigin)
+            }.isSuccess
+            if (ok && liveAdded.isNotEmpty()) break
         }
         if (liveAdded.isEmpty()) {
-            for (page in 1..10) {
-                val pageArr = runCatching {
-                    val body = executeRaw(
-                        endpoint,
-                        portal,
-                        "type=itv&action=get_ordered_list&genre=*&force_ch_link_check=&fav=0&sortby=number&p=$page",
-                        token,
-                        userAgent,
-                    )
-                    extractDataArray(parseJsonSafely(body))
-                }.getOrDefault(JSONArray())
-                if (pageArr.length() == 0) break
-                appendLiveChannels(pageArr, portal, genreMap, favoriteLiveIds, liveAdded, streams)
+            fetchAllStalkerPages(
+                endpoint = endpoint,
+                portal = portal,
+                baseQuery = "type=itv&action=get_ordered_list&genre=*&force_ch_link_check=&fav=0&sortby=number",
+                token = token,
+                userAgent = userAgent,
+                maxPages = 1500,
+                isCfHost = isCfHost,
+            ) { arr ->
+                val before = liveAdded.size
+                appendLiveChannels(arr, portal, genreMap, favoriteLiveIds, liveAdded, streams, epOrigin)
+                liveAdded.size - before
+            }
+        }
+        if (liveAdded.isEmpty() && genreMap.isNotEmpty()) {
+            for (genreId in genreMap.keys) {
+                val encGenre = URLEncoder.encode(genreId, "UTF-8")
+                fetchAllStalkerPages(
+                    endpoint = endpoint,
+                    portal = portal,
+                    baseQuery = "type=itv&action=get_ordered_list&genre=$encGenre&force_ch_link_check=&fav=0&sortby=number",
+                    token = token,
+                    userAgent = userAgent,
+                    maxPages = 100,
+                    isCfHost = isCfHost,
+                ) { arr ->
+                    val before = liveAdded.size
+                    appendLiveChannels(arr, portal, genreMap, favoriteLiveIds, liveAdded, streams, epOrigin)
+                    liveAdded.size - before
+                }
             }
         }
 
-        // VOD categories & multi-page list
+        // VOD categories & FULL paginated movies list (NO 5-page cap!)
         val vodCatMap = mutableMapOf<String, String>()
         runCatching {
             val body = executeRaw(endpoint, portal, "type=vod&action=get_categories", token, userAgent)
@@ -453,40 +479,87 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             }
         }
         val movieAdded = mutableSetOf<String>()
-        for (page in 1..5) {
-            val arr = runCatching {
-                val body = executeRaw(endpoint, portal, "type=vod&action=get_ordered_list&p=$page&sortby=added", token, userAgent)
-                extractDataArray(parseJsonSafely(body))
-            }.getOrDefault(JSONArray())
-            if (arr.length() == 0) break
+        val seriesAdded = mutableSetOf<String>()
+
+        fun appendVodArray(arr: JSONArray): Int {
+            var addedCount = 0
             for (i in 0 until arr.length()) {
                 val m = arr.optJSONObject(i) ?: continue
                 val id = m.optString("id")
-                if (id.isBlank() || !movieAdded.add(id)) continue
+                if (id.isBlank()) continue
+                val isSeriesItem = m.optInt("is_series", 0) == 1 ||
+                    m.optString("is_series", "0") == "1" ||
+                    m.optInt("series", 0) == 1
+                if (isSeriesItem) {
+                    if (!seriesAdded.add(id)) continue
+                } else {
+                    if (!movieAdded.add(id)) continue
+                }
                 val catId = m.optString("category_id", "0")
                 val cmd = m.optString("cmd", "")
+                val rawPoster = m.optString("screenshot_uri", "").ifBlank { m.optString("poster", "") }
                 streams += StreamItemEntity(
                     portalId = portal.id,
                     remoteId = id,
-                    contentType = ContentType.MOVIE,
-                    title = m.optString("name", "Movie"),
+                    contentType = if (isSeriesItem) ContentType.SERIES else ContentType.MOVIE,
+                    title = m.optString("name", if (isSeriesItem) "Series" else "Movie"),
                     categoryId = catId,
-                    categoryName = vodCatMap[catId] ?: "Movies",
-                    logoUrl = m.optString("screenshot_uri", ""),
+                    categoryName = vodCatMap[catId] ?: if (isSeriesItem) "Series" else "Movies",
+                    logoUrl = resolveStalkerAssetUrl(rawPoster, epOrigin),
                     cmd = cmd,
-                    streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd),
+                    streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd, epOrigin),
                     plot = m.optString("description", ""),
                     year = m.optString("year", ""),
                     genre = m.optString("genres_str", ""),
                     director = m.optString("director", ""),
                     cast = m.optString("actors", ""),
                     rating = m.optString("rating_imdb", "0").replace(',', '.').toFloatOrNull()?.coerceIn(0f, 10f) ?: 0f,
-                    isFavorite = id in favoriteMovieIds,
+                    isFavorite = if (isSeriesItem) id in favoriteSeriesIds else id in favoriteMovieIds,
+                )
+                addedCount++
+            }
+            return addedCount
+        }
+
+        fetchAllStalkerPages(
+            endpoint = endpoint,
+            portal = portal,
+            baseQuery = "type=vod&action=get_ordered_list&category=*&sortby=added",
+            token = token,
+            userAgent = userAgent,
+            maxPages = 250,
+            isCfHost = isCfHost,
+            onPage = ::appendVodArray,
+        )
+        if (movieAdded.isEmpty() && seriesAdded.isEmpty()) {
+            fetchAllStalkerPages(
+                endpoint = endpoint,
+                portal = portal,
+                baseQuery = "type=vod&action=get_ordered_list&sortby=added",
+                token = token,
+                userAgent = userAgent,
+                maxPages = 250,
+                isCfHost = isCfHost,
+                onPage = ::appendVodArray,
+            )
+        }
+        if (movieAdded.isEmpty() && vodCatMap.isNotEmpty()) {
+            for (catId in vodCatMap.keys) {
+                val encCat = URLEncoder.encode(catId, "UTF-8")
+                fetchAllStalkerPages(
+                    endpoint = endpoint,
+                    portal = portal,
+                    baseQuery = "type=vod&action=get_ordered_list&category=$encCat&sortby=added",
+                    token = token,
+                    userAgent = userAgent,
+                    maxPages = 40,
+                    isCfHost = isCfHost,
+                    onPage = ::appendVodArray,
                 )
             }
         }
 
-        // Series categories & first pages (best effort for portals supporting type=series)
+        // Series categories & FULL paginated series list (NO 3-page cap!)
         val seriesCatMap = mutableMapOf<String, String>()
         runCatching {
             val body = executeRaw(endpoint, portal, "type=series&action=get_categories", token, userAgent)
@@ -506,19 +579,15 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                 }
             }
         }
-        val seriesAdded = mutableSetOf<String>()
-        for (page in 1..3) {
-            val arr = runCatching {
-                val body = executeRaw(endpoint, portal, "type=series&action=get_ordered_list&p=$page&sortby=added", token, userAgent)
-                extractDataArray(parseJsonSafely(body))
-            }.getOrDefault(JSONArray())
-            if (arr.length() == 0) break
+        fun appendSeriesArray(arr: JSONArray): Int {
+            var addedCount = 0
             for (i in 0 until arr.length()) {
                 val s = arr.optJSONObject(i) ?: continue
                 val id = s.optString("id")
                 if (id.isBlank() || !seriesAdded.add(id)) continue
                 val catId = s.optString("category_id", "0")
                 val cmd = s.optString("cmd", "")
+                val rawPoster = s.optString("screenshot_uri", "").ifBlank { s.optString("poster", "") }
                 streams += StreamItemEntity(
                     portalId = portal.id,
                     remoteId = id,
@@ -526,9 +595,9 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     title = s.optString("name", "Series"),
                     categoryId = catId,
                     categoryName = seriesCatMap[catId] ?: "Series",
-                    logoUrl = s.optString("screenshot_uri", ""),
+                    logoUrl = resolveStalkerAssetUrl(rawPoster, epOrigin),
                     cmd = cmd,
-                    streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd),
+                    streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd, epOrigin),
                     plot = s.optString("description", ""),
                     year = s.optString("year", ""),
                     genre = s.optString("genres_str", ""),
@@ -536,6 +605,46 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     cast = s.optString("actors", ""),
                     rating = s.optString("rating_imdb", "0").replace(',', '.').toFloatOrNull()?.coerceIn(0f, 10f) ?: 0f,
                     isFavorite = id in favoriteSeriesIds,
+                )
+                addedCount++
+            }
+            return addedCount
+        }
+        val seriesBefore = seriesAdded.size
+        fetchAllStalkerPages(
+            endpoint = endpoint,
+            portal = portal,
+            baseQuery = "type=series&action=get_ordered_list&category=*&sortby=added",
+            token = token,
+            userAgent = userAgent,
+            maxPages = 200,
+            isCfHost = isCfHost,
+            onPage = ::appendSeriesArray,
+        )
+        if (seriesAdded.size == seriesBefore) {
+            fetchAllStalkerPages(
+                endpoint = endpoint,
+                portal = portal,
+                baseQuery = "type=series&action=get_ordered_list&sortby=added",
+                token = token,
+                userAgent = userAgent,
+                maxPages = 200,
+                isCfHost = isCfHost,
+                onPage = ::appendSeriesArray,
+            )
+        }
+        if (seriesAdded.size == seriesBefore && seriesCatMap.isNotEmpty()) {
+            for (catId in seriesCatMap.keys) {
+                val encCat = URLEncoder.encode(catId, "UTF-8")
+                fetchAllStalkerPages(
+                    endpoint = endpoint,
+                    portal = portal,
+                    baseQuery = "type=series&action=get_ordered_list&category=$encCat&sortby=added",
+                    token = token,
+                    userAgent = userAgent,
+                    maxPages = 30,
+                    isCfHost = isCfHost,
+                    onPage = ::appendSeriesArray,
                 )
             }
         }
@@ -547,6 +656,64 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             categories = categories,
             streams = streams,
         )
+    }
+
+    private suspend fun fetchAllStalkerPages(
+        endpoint: String,
+        portal: PortalEntity,
+        baseQuery: String,
+        token: String,
+        userAgent: String,
+        maxPages: Int,
+        isCfHost: Boolean,
+        onPage: (JSONArray) -> Int,
+    ) {
+        var totalPages = maxPages
+        var consecutiveEmpty = 0
+        for (page in 1..maxPages) {
+            if (page > totalPages) break
+            var hitRateLimit = false
+            val parsed = runCatching {
+                val body = executeRaw(endpoint, portal, "$baseQuery&p=$page", token, userAgent)
+                parseJsonSafely(body)
+            }.onFailure { err ->
+                if (err.message?.startsWith("HTTP 429") == true) {
+                    hitRateLimit = true
+                }
+            }.getOrNull()
+            if (hitRateLimit || parsed == null) break
+
+            val jsObj = parsed.optJSONObject("js")
+            if (page == 1 && jsObj != null) {
+                val totalItems = jsObj.optString("total_items", "0").toIntOrNull() ?: 0
+                val maxPerPage = jsObj.optString("max_page_items", "0").toIntOrNull() ?: 0
+                if (totalItems > 0 && maxPerPage > 0) {
+                    totalPages = ((totalItems + maxPerPage - 1) / maxPerPage).coerceAtMost(maxPages)
+                }
+            }
+
+            val arr = extractDataArray(parsed)
+            if (arr.length() == 0) break
+            val added = onPage(arr)
+            if (added == 0) {
+                consecutiveEmpty++
+                if (consecutiveEmpty >= 2) break
+            } else {
+                consecutiveEmpty = 0
+            }
+            if (isCfHost && page < totalPages) {
+                kotlinx.coroutines.delay(60L)
+            }
+        }
+    }
+
+    private fun resolveStalkerAssetUrl(raw: String, origin: String?): String {
+        val cleaned = raw.trim().takeUnless { it.isBlank() || it.equals("null", true) } ?: return ""
+        return if (cleaned.startsWith("http://", true) || cleaned.startsWith("https://", true)) {
+            cleaned
+        } else {
+            PortalUrlHelper.cleanStalkerCmdUrl(cleaned, origin)
+        }
     }
 
     private fun extractDataArray(json: JSONObject): JSONArray {
@@ -564,6 +731,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         favoriteLiveIds: Set<String>,
         added: MutableSet<String>,
         out: MutableList<StreamItemEntity>,
+        epOrigin: String? = null,
     ) {
         for (i in 0 until dataArr.length()) {
             val ch = dataArr.optJSONObject(i) ?: continue
@@ -571,6 +739,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             if (id.isBlank() || !added.add(id)) continue
             val genreId = ch.optString("tv_genre_id", "0")
             val cmd = ch.optString("cmd", "")
+            val rawLogo = ch.optString("logo", "")
             out += StreamItemEntity(
                 portalId = portal.id,
                 remoteId = id,
@@ -578,15 +747,144 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                 title = ch.optString("name", "Channel"),
                 categoryId = genreId,
                 categoryName = genreMap[genreId] ?: "Live",
-                logoUrl = ch.optString("logo", ""),
+                logoUrl = resolveStalkerAssetUrl(rawLogo, epOrigin),
                 cmd = cmd,
-                streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd),
-                epgChannelId = ch.optString("xmltv_id", "").ifBlank { id },
-                channelNumber = ch.optString("number").toIntOrNull() ?: (added.size),
+                streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd, epOrigin),
+                epgChannelId = ch.optString("xmltv_id", "").takeUnless { it == "null" }.orEmpty().ifBlank { id },
+                channelNumber = ch.optString("number").toIntOrNull() ?: added.size,
                 hasCatchup = ch.optInt("enable_tv_archive", 0) == 1,
                 isFavorite = id in favoriteLiveIds,
             )
         }
+    }
+
+    suspend fun fetchSeriesInfo(
+        portal: PortalEntity,
+        seriesId: String,
+        fallbackCmd: String,
+        userAgent: String,
+    ): VodDetailInfo {
+        val (endpoint, token) = runCatching {
+            val ep = endpointCache[portal.id]
+            val tok = tokenCache[portal.id]
+            if (!ep.isNullOrBlank() && !tok.isNullOrBlank()) ep to tok else handshake(portal, userAgent)
+        }.getOrElse {
+            return VodDetailInfo(plot = "", genre = "", cast = "", director = "", duration = "", year = "", rating = 0f, backdropUrl = "")
+        }
+        ensureProfileInitialized(endpoint, portal, token, userAgent)
+        val epOrigin = PortalUrlHelper.extractOrigin(endpoint)
+        val encMovieId = URLEncoder.encode(seriesId, "UTF-8")
+        val episodesMap = sortedMapOf<Int, MutableList<EpisodeItem>>()
+
+        for (typeParam in listOf("series", "vod")) {
+            val seasonsJson = runCatching {
+                val body = executeRaw(endpoint, portal, "type=$typeParam&action=get_ordered_list&movie_id=$encMovieId&p=1&sortby=added", token, userAgent)
+                parseJsonSafely(body)
+            }.getOrNull() ?: continue
+            val seasonsArr = extractDataArray(seasonsJson)
+            if (seasonsArr.length() == 0) continue
+
+            for (i in 0 until seasonsArr.length()) {
+                val item = seasonsArr.optJSONObject(i) ?: continue
+                val isSeason = item.optInt("is_season", 0) == 1 ||
+                    item.optString("is_season", "0") == "1" ||
+                    item.has("series") && item.optJSONArray("series") != null
+                if (isSeason) {
+                    val seasonId = item.optString("id")
+                    val seasonNum = item.optString("season_number")
+                        .toIntOrNull()
+                        ?: Regex("""\d+""").find(item.optString("name", ""))?.value?.toIntOrNull()
+                        ?: (i + 1)
+                    val seasonCmd = item.optString("cmd", fallbackCmd)
+                    val seriesNums = item.optJSONArray("series")
+                    if (seriesNums != null && seriesNums.length() > 0) {
+                        val list = episodesMap.getOrPut(seasonNum) { mutableListOf() }
+                        for (j in 0 until seriesNums.length()) {
+                            val epNum = seriesNums.optInt(j, j + 1)
+                            list += EpisodeItem(
+                                id = "${seasonId}_$epNum",
+                                seasonNumber = seasonNum,
+                                episodeNumber = epNum,
+                                title = "Episode $epNum",
+                                duration = "",
+                                plot = "",
+                                imageUrl = resolveStalkerAssetUrl(item.optString("screenshot_uri", ""), epOrigin),
+                                streamUrl = "",
+                                containerExtension = "ts",
+                                cmd = seasonCmd,
+                                seriesEpisodeNumber = epNum,
+                            )
+                        }
+                    } else if (seasonId.isNotBlank()) {
+                        val encSeason = URLEncoder.encode(seasonId, "UTF-8")
+                        val epArr = runCatching {
+                            val body = executeRaw(
+                                endpoint,
+                                portal,
+                                "type=$typeParam&action=get_ordered_list&movie_id=$encMovieId&season_id=$encSeason&p=1&sortby=added",
+                                token,
+                                userAgent,
+                            )
+                            extractDataArray(parseJsonSafely(body))
+                        }.getOrDefault(JSONArray())
+                        val list = episodesMap.getOrPut(seasonNum) { mutableListOf() }
+                        for (j in 0 until epArr.length()) {
+                            val ep = epArr.optJSONObject(j) ?: continue
+                            val epId = ep.optString("id", "${seasonId}_${j + 1}")
+                            val epNum = ep.optString("series_number")
+                                .toIntOrNull()
+                                ?: Regex("""\d+""").find(ep.optString("name", ""))?.value?.toIntOrNull()
+                                ?: (j + 1)
+                            val epCmd = ep.optString("cmd", seasonCmd)
+                            list += EpisodeItem(
+                                id = epId,
+                                seasonNumber = seasonNum,
+                                episodeNumber = epNum,
+                                title = ep.optString("name", "Episode $epNum"),
+                                duration = ep.optString("time", ""),
+                                plot = ep.optString("description", ""),
+                                imageUrl = resolveStalkerAssetUrl(ep.optString("screenshot_uri", ""), epOrigin),
+                                streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(epCmd, epOrigin),
+                                containerExtension = "mp4",
+                                cmd = epCmd,
+                                seriesEpisodeNumber = epNum,
+                            )
+                        }
+                    }
+                } else {
+                    val epId = item.optString("id", "ep_${i + 1}")
+                    val epNum = item.optString("series_number").toIntOrNull() ?: (i + 1)
+                    val epCmd = item.optString("cmd", fallbackCmd)
+                    val list = episodesMap.getOrPut(1) { mutableListOf() }
+                    list += EpisodeItem(
+                        id = epId,
+                        seasonNumber = 1,
+                        episodeNumber = epNum,
+                        title = item.optString("name", "Episode $epNum"),
+                        duration = item.optString("time", ""),
+                        plot = item.optString("description", ""),
+                        imageUrl = resolveStalkerAssetUrl(item.optString("screenshot_uri", ""), epOrigin),
+                        streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(epCmd, epOrigin),
+                        containerExtension = "mp4",
+                        cmd = epCmd,
+                        seriesEpisodeNumber = epNum,
+                    )
+                }
+            }
+            if (episodesMap.isNotEmpty()) break
+        }
+
+        return VodDetailInfo(
+            plot = "",
+            genre = "",
+            cast = "",
+            director = "",
+            duration = "",
+            year = "",
+            rating = 0f,
+            backdropUrl = "",
+            episodesBySeason = episodesMap.mapValues { (_, list) -> list.sortedBy { it.episodeNumber } },
+        )
     }
 
     suspend fun createLink(
@@ -595,6 +893,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         contentType: ContentType,
         userAgent: String,
         forceRefresh: Boolean = false,
+        seriesEpisodeNumber: Int = 0,
     ): String {
         val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
         val fallbackUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd, origin)
@@ -603,18 +902,20 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             ContentType.MOVIE -> "vod"
             ContentType.SERIES -> "vod"
         }
-        val encodedCmd = URLEncoder.encode(cmd.trim(), "UTF-8")
+        val seriesParam = if (seriesEpisodeNumber > 0) seriesEpisodeNumber.toString() else ""
+        // Use %20 instead of + so strict Stalker/Ministra PHP panels parse "ffmpeg http://..." cleanly
+        val encodedCmd = URLEncoder.encode(cmd.trim(), "UTF-8").replace("+", "%20")
         val queryVariants = buildList {
-            add("type=$typeParam&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0")
+            add("type=$typeParam&action=create_link&cmd=$encodedCmd&series=$seriesParam&forced_storage=0&disable_ad=0")
             if (contentType == ContentType.SERIES) {
-                add("type=series&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0")
+                add("type=series&action=create_link&cmd=$encodedCmd&series=$seriesParam&forced_storage=0&disable_ad=0")
             }
             add("type=$typeParam&action=create_link&cmd=$encodedCmd&forced_storage=undefined&disable_ad=0")
             add("type=$typeParam&action=create_link&cmd=$encodedCmd")
             val cleanedOnly = PortalUrlHelper.cleanStalkerCmdUrl(cmd, origin)
             if (cleanedOnly != cmd.trim() && cleanedOnly.isNotBlank()) {
-                val encClean = URLEncoder.encode(cleanedOnly, "UTF-8")
-                add("type=$typeParam&action=create_link&cmd=$encClean&series=&forced_storage=0&disable_ad=0")
+                val encClean = URLEncoder.encode(cleanedOnly, "UTF-8").replace("+", "%20")
+                add("type=$typeParam&action=create_link&cmd=$encClean&series=$seriesParam&forced_storage=0&disable_ad=0")
             }
         }
 

@@ -70,6 +70,7 @@ data class PlaybackRequest(
     val isCatchup: Boolean = false,
     val epgChannelId: String = "",
     val headers: Map<String, String> = emptyMap(),
+    val seriesEpisodeNumber: Int = 0,
     val refreshNonce: Int = 0,
 )
 
@@ -259,7 +260,11 @@ class MainViewModel(
         _overlayStack.value = _overlayStack.value + AppOverlayScreen.MediaDetail(item)
         _mediaDetailState.value = MediaDetailState(loading = true)
         val portal = activePortal.value
-        if (portal != null && portal.type == PortalType.XTREAM) {
+        val canFetchDetails = portal != null && (
+            portal.type == PortalType.XTREAM ||
+                (portal.type == PortalType.STALKER && item.contentType == ContentType.SERIES)
+            )
+        if (canFetchDetails) {
             viewModelScope.launch {
                 runCatching {
                     repository.fetchVodDetails(portal, item, preferences.value.userAgent)
@@ -537,6 +542,7 @@ class MainViewModel(
                     ),
                     preferences.value.userAgent,
                     forceRefresh = true,
+                    seriesEpisodeNumber = request.seriesEpisodeNumber,
                 )
             }.getOrNull()
             if (!freshUrl.isNullOrBlank()) {
@@ -769,9 +775,10 @@ class MainViewModel(
             _isResolvingStream.value = true
             val resolvedUrl = runCatching {
                 repository.resolvePlayableUrl(portal, item, preferences.value.userAgent)
-            }.getOrElse {
+            }.getOrElse { err ->
                 _isResolvingStream.value = false
-                _messages.tryEmit(strings.streamResolveError)
+                val detail = err.message?.takeIf { it.isNotBlank() }
+                _messages.tryEmit(detail?.let { "${strings.streamResolveError}: $it" } ?: strings.streamResolveError)
                 return@launch
             }
             _isResolvingStream.value = false
@@ -818,23 +825,48 @@ class MainViewModel(
         episode: EpisodeItem,
         forceExternal: Boolean = false,
     ) {
-        if (forceExternal || preferences.value.preferExternalPlayer) {
-            launchExternalPlayer(context, episode.streamUrl, "${series.title} - ${episode.title}")
-            return
-        }
+        val portal = activePortal.value
         val strings = stringsFor(preferences.value.language)
-        val req = PlaybackRequest(
-            streamKey = "EP_${series.id}_${episode.id}",
-            streamItemId = series.id,
-            contentType = ContentType.SERIES,
-            title = series.title,
-            subtitle = "${strings.seasonLabel(episode.seasonNumber)} • ${strings.episodeLabel(episode.episodeNumber)} - ${episode.title}",
-            logoUrl = episode.imageUrl.ifBlank { series.logoUrl },
-            streamUrl = episode.streamUrl,
-            isLive = false,
-            headers = repository.buildPlaybackHeaders(activePortal.value, preferences.value.userAgent),
-        )
-        pushOrReplacePlayer(req)
+        viewModelScope.launch {
+            val resolvedUrl = if (portal != null && portal.type == PortalType.STALKER && episode.cmd.isNotBlank()) {
+                _isResolvingStream.value = true
+                val res = runCatching {
+                    repository.resolvePlayableUrl(
+                        portal = portal,
+                        item = series.copy(cmd = episode.cmd, streamUrl = episode.streamUrl),
+                        userAgent = preferences.value.userAgent,
+                        seriesEpisodeNumber = episode.seriesEpisodeNumber,
+                    )
+                }
+                _isResolvingStream.value = false
+                res.getOrElse { err ->
+                    val detail = err.message?.takeIf { it.isNotBlank() }
+                    _messages.tryEmit(detail?.let { "${strings.streamResolveError}: $it" } ?: strings.streamResolveError)
+                    return@launch
+                }
+            } else {
+                episode.streamUrl
+            }
+
+            if (forceExternal || preferences.value.preferExternalPlayer) {
+                launchExternalPlayer(context, resolvedUrl, "${series.title} - ${episode.title}")
+                return@launch
+            }
+            val req = PlaybackRequest(
+                streamKey = "EP_${series.id}_${episode.id}",
+                streamItemId = series.id,
+                contentType = ContentType.SERIES,
+                title = series.title,
+                subtitle = "${strings.seasonLabel(episode.seasonNumber)} • ${strings.episodeLabel(episode.episodeNumber)} - ${episode.title}",
+                logoUrl = episode.imageUrl.ifBlank { series.logoUrl },
+                streamUrl = resolvedUrl,
+                cmd = episode.cmd,
+                isLive = false,
+                headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, resolvedUrl),
+                seriesEpisodeNumber = episode.seriesEpisodeNumber,
+            )
+            pushOrReplacePlayer(req)
+        }
     }
 
     fun playCatchup(
@@ -929,7 +961,12 @@ class MainViewModel(
                         preferences.value.userAgent,
                     )
                 }.getOrDefault(entry.streamUrl)
-                pushOrReplacePlayer(req.copy(streamUrl = url))
+                pushOrReplacePlayer(
+                    req.copy(
+                        streamUrl = url,
+                        headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, url),
+                    )
+                )
             }
         } else {
             pushOrReplacePlayer(req)
