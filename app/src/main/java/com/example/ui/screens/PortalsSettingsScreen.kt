@@ -81,6 +81,11 @@ import com.example.localization.LocalAppStrings
 import com.example.ui.components.PinDialog
 import com.example.ui.components.PortalTypeBadge
 import com.example.ui.components.QualityBadge
+import com.example.ui.components.formatPortalCodeLabel
+import com.example.ui.components.formatPortalDateTime
+import com.example.ui.components.formatPortalExpiry
+import com.example.ui.components.isPortalExpired
+import com.example.ui.components.isPortalExpiringSoon
 import com.example.ui.theme.AccentTheme
 import com.example.ui.theme.ErrorRose
 import com.example.ui.theme.MonoFamily
@@ -89,6 +94,7 @@ import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.OnlineEmerald
+import com.example.ui.theme.RatingAmber
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
@@ -645,6 +651,75 @@ fun PortalsSettingsScreen(
                         )
                     }
                     Spacer(Modifier.height(12.dp))
+                    if (activePortal != null) {
+                        val expiryLabel = formatPortalExpiry(activePortal, strings.unlimited)
+                        val expired = isPortalExpired(activePortal.expiryDate)
+                        val expiringSoon = isPortalExpiringSoon(activePortal.expiryDate)
+                        val expiryColor = when {
+                            expired -> ErrorRose
+                            expiringSoon -> RatingAmber
+                            else -> OnlineEmerald
+                        }
+                        val syncDate = formatPortalDateTime(activePortal.lastSyncedAt)
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = ObsidianBg,
+                            border = BorderStroke(1.dp, ObsidianBorder),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Text(
+                                    text = "${activePortal.name} (${activePortal.type.name})",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (activePortal.type == PortalType.M3U_FILE) {
+                                        activePortal.localFileUri.substringAfterLast('/')
+                                    } else {
+                                        activePortal.serverUrl
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = formatPortalCodeLabel(activePortal),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = if (expired) "${strings.expired}: $expiryLabel" else strings.expiresOn(expiryLabel),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = MonoFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = expiryColor,
+                                )
+                                if (activePortal.maxConnections.isNotBlank()) {
+                                    Text(
+                                        text = strings.maxConnections("${activePortal.activeConnections.ifBlank { "0" }}/${activePortal.maxConnections}"),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                                        color = TextSecondary,
+                                    )
+                                }
+                                if (syncDate.isNotBlank()) {
+                                    Text(
+                                        text = "Date: $syncDate",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                                        color = TextTertiary,
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = ObsidianBg,
@@ -653,7 +728,7 @@ fun PortalsSettingsScreen(
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
                                 text = strings.createdByText,
@@ -852,17 +927,50 @@ private fun PortalItemCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (portal.macAddress.isNotBlank() && portal.type == PortalType.STALKER) {
-                Text(
-                    text = portal.macAddress,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
-                    color = MaterialTheme.colorScheme.primary,
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = formatPortalCodeLabel(portal),
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val expiryLabel = formatPortalExpiry(portal, strings.unlimited)
+            val expired = isPortalExpired(portal.expiryDate)
+            val expiringSoon = isPortalExpiringSoon(portal.expiryDate)
+            val expiryColor = when {
+                expired -> ErrorRose
+                expiringSoon -> RatingAmber
+                else -> OnlineEmerald
+            }
+            val syncDate = formatPortalDateTime(portal.lastSyncedAt)
+            Spacer(Modifier.height(5.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                QualityBadge(
+                    label = if (expired) "${strings.expired}: $expiryLabel" else strings.expiresOn(expiryLabel),
+                    containerColor = expiryColor.copy(alpha = 0.14f),
+                    contentColor = expiryColor,
                 )
-            } else if (portal.username.isNotBlank() && portal.type == PortalType.XTREAM) {
+                if (portal.maxConnections.isNotBlank()) {
+                    Text(
+                        text = strings.maxConnections("${portal.activeConnections.ifBlank { "0" }}/${portal.maxConnections}"),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                        color = TextSecondary,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (syncDate.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "User: ${portal.username}",
+                    text = "Date: $syncDate",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
-                    color = MaterialTheme.colorScheme.primary,
+                    color = TextTertiary,
+                    maxLines = 1,
                 )
             }
             Spacer(Modifier.height(6.dp))

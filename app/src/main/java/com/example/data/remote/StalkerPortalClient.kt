@@ -16,6 +16,9 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import javax.net.ssl.SSLException
 
 data class StalkerSyncResult(
@@ -243,9 +246,20 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             )
             val js = parseJsonSafely(profileBody).optJSONObject("js")
             if (js != null) {
-                expiryDate = js.optString("expire_billing_date", "").ifBlank {
-                    js.optString("phone", "")
-                }
+                val rawExpiry = listOf(
+                    js.optString("expire_billing_date", ""),
+                    js.optString("end_date", ""),
+                    js.optString("exp_date", ""),
+                    js.optString("tariff_expired_date", ""),
+                    js.optString("phone", ""),
+                ).firstOrNull { candidate ->
+                    val cleaned = candidate.trim()
+                    cleaned.isNotBlank() &&
+                        !cleaned.equals("null", ignoreCase = true) &&
+                        !cleaned.equals("0", ignoreCase = true) &&
+                        !cleaned.startsWith("0000-00-00")
+                }.orEmpty().trim()
+                expiryDate = formatServerExpiryDate(rawExpiry)
                 if (js.optInt("status", 0) == 1) status = "Blocked"
             }
         }
@@ -564,5 +578,18 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             )
         }
         return result
+    }
+
+    private fun formatServerExpiryDate(raw: String): String {
+        val cleaned = raw.trim()
+        if (cleaned.isBlank() || cleaned.equals("null", true) || cleaned == "0" || cleaned.startsWith("0000-00-00")) {
+            return ""
+        }
+        val numeric = cleaned.toLongOrNull()
+        if (numeric != null && numeric > 100_000_000L) {
+            val millis = if (numeric > 99_999_999_999L) numeric else numeric * 1000L
+            return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
+        }
+        return cleaned
     }
 }

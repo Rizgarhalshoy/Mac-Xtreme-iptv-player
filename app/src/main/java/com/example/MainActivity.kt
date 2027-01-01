@@ -74,6 +74,7 @@ import com.example.localization.LocalAppStrings
 import com.example.localization.stringsFor
 import com.example.ui.components.AddEditPortalDialog
 import com.example.ui.components.BulkImportPortalsDialog
+import com.example.ui.components.KurdishSignatureBanner
 import com.example.ui.components.PinDialog
 import com.example.ui.components.QuickStreamDialog
 import com.example.ui.screens.EpgGuideScreen
@@ -297,7 +298,7 @@ fun KurdStbApp(
                                     .fillMaxHeight(),
                                 contentAlignment = Alignment.TopCenter,
                             ) {
-                                Box(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .widthIn(max = if (useRail) 1600.dp else 680.dp)
@@ -305,7 +306,13 @@ fun KurdStbApp(
                                             if (isTelevision) Modifier.padding(horizontal = 20.dp, vertical = 12.dp) else Modifier
                                         ),
                                 ) {
-                                    Crossfade(targetState = selectedTab, label = "tab_crossfade") { tab ->
+                                    KurdishSignatureBanner()
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    ) {
+                                        Crossfade(targetState = selectedTab, label = "tab_crossfade") { tab ->
                                         when (tab) {
                                             MainTab.HOME -> HomeScreen(
                                                 activePortal = activePortal,
@@ -389,6 +396,7 @@ fun KurdStbApp(
                                                 onPlayLive = { viewModel.playStreamItem(context, it) },
                                                 onPlayCatchup = { ch, prog -> viewModel.playCatchup(context, ch, prog) },
                                             )
+                                        }
                                         }
                                     }
                                 }

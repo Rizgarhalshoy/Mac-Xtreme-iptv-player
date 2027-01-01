@@ -207,12 +207,15 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             throw IllegalStateException("Authentication failed ($status)")
         }
 
-        val expRaw = userInfo.optString("exp_date", "")
-        val expTimestamp = if (expRaw.equals("null", true)) null else expRaw.toLongOrNull()
-        val expDateStr = if (expTimestamp != null && expTimestamp > 0L) {
-            SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(expTimestamp * 1000L))
-        } else {
-            ""
+        val expRaw = userInfo.optString("exp_date", "").trim()
+        val expTimestamp = if (expRaw.equals("null", true) || expRaw.isBlank()) null else expRaw.toLongOrNull()
+        val expDateStr = when {
+            expTimestamp != null && expTimestamp > 0L -> {
+                val millis = if (expTimestamp > 99_999_999_999L) expTimestamp else expTimestamp * 1000L
+                SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
+            }
+            expRaw.isNotBlank() && !expRaw.equals("null", true) && expRaw != "0" && !expRaw.startsWith("0000-00-00") -> expRaw
+            else -> "Unlimited"
         }
 
         // Detect preferred live format from allowed_output_formats
