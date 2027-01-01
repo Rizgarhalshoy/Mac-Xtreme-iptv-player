@@ -93,6 +93,7 @@ import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
+import com.example.ui.theme.ThemeMode
 import com.example.ui.viewmodel.AppOverlayScreen
 import com.example.ui.viewmodel.MainTab
 import com.example.ui.viewmodel.MainViewModel
@@ -192,12 +193,26 @@ fun KurdStbApp(
         uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
 
+    val isDarkTheme = preferences.themeMode == ThemeMode.DARK
+    LaunchedEffect(isDarkTheme) {
+        val activity = context as? ComponentActivity ?: return@LaunchedEffect
+        val style = if (isDarkTheme) {
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        }
+        activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+    }
+
     CompositionLocalProvider(
         LocalAppLanguage provides preferences.language,
         LocalAppStrings provides strings,
         LocalLayoutDirection provides preferences.language.layoutDirection,
     ) {
-        KurdStbTheme(accentTheme = preferences.accentTheme) {
+        KurdStbTheme(
+            accentTheme = preferences.accentTheme,
+            themeMode = preferences.themeMode,
+        ) {
             val navItems = listOf(
                 NavItem(MainTab.HOME, strings.navHome, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
                 NavItem(MainTab.LIVE, strings.navLive, Icons.Rounded.LiveTv, Icons.Outlined.LiveTv, "nav_live"),
@@ -323,6 +338,8 @@ fun KurdStbApp(
                                                 favorites = favorites,
                                                 watchHistory = watchHistory,
                                                 isSyncing = isSyncing,
+                                                isDarkTheme = isDarkTheme,
+                                                onToggleTheme = viewModel::toggleThemeMode,
                                                 onToggleLanguage = viewModel::toggleLanguage,
                                                 onOpenSettings = viewModel::openSettings,
                                                 onAddPortal = viewModel::openAddPortalDialog,
@@ -423,6 +440,7 @@ fun KurdStbApp(
                         onSwitchPortal = viewModel::switchPortal,
                         onSyncPortal = viewModel::syncPortal,
                         onDeletePortal = viewModel::deletePortal,
+                        onSelectThemeMode = viewModel::setThemeMode,
                         onSelectAccentTheme = viewModel::setAccentTheme,
                         onSelectAspectRatio = viewModel::setAspectRatio,
                         onSelectPlayerEngine = viewModel::setPlayerEngineMode,

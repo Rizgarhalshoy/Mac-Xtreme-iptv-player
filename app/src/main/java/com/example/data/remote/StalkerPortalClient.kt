@@ -233,34 +233,50 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         var expiryDate = ""
         var status = "Active"
 
-        // Profile fetch (best effort)
+        // Profile & account expiration fetch (try multiple Stalker/Ministra endpoints)
         runCatching {
             val snParam = if (portal.deviceSn.isNotBlank()) "&sn=${URLEncoder.encode(portal.deviceSn, "UTF-8")}" else ""
             val devParam = if (portal.deviceId.isNotBlank()) "&device_id=${URLEncoder.encode(portal.deviceId, "UTF-8")}" else ""
-            val profileBody = executeRaw(
-                endpoint = endpoint,
-                portal = portal,
-                query = "type=stb&action=get_profile&stb_type=MAG254&ver=ImageDescription&num_banks=2&image_version=218$snParam$devParam",
-                token = token,
-                userAgent = userAgent,
+            val macNorm = normalizedMac(portal.macAddress)
+            val macParam = if (macNorm.isNotBlank()) "&mac=${URLEncoder.encode(macNorm, "UTF-8")}" else ""
+
+            val infoQueries = listOf(
+                "type=account_info&action=get_main_info$macParam",
+                "type=stb&action=get_profile&stb_type=MAG254&ver=ImageDescription&num_banks=2&image_version=218&auth_second_step=1$snParam$devParam$macParam",
+                "type=account_info&action=get_profile$macParam",
             )
-            val js = parseJsonSafely(profileBody).optJSONObject("js")
-            if (js != null) {
-                val rawExpiry = listOf(
-                    js.optString("expire_billing_date", ""),
-                    js.optString("end_date", ""),
-                    js.optString("exp_date", ""),
-                    js.optString("tariff_expired_date", ""),
-                    js.optString("phone", ""),
-                ).firstOrNull { candidate ->
-                    val cleaned = candidate.trim()
-                    cleaned.isNotBlank() &&
-                        !cleaned.equals("null", ignoreCase = true) &&
-                        !cleaned.equals("0", ignoreCase = true) &&
-                        !cleaned.startsWith("0000-00-00")
-                }.orEmpty().trim()
-                expiryDate = formatServerExpiryDate(rawExpiry)
-                if (js.optInt("status", 0) == 1) status = "Blocked"
+
+            for (q in infoQueries) {
+                val body = runCatching {
+                    executeRaw(
+                        endpoint = endpoint,
+                        portal = portal,
+                        query = q,
+                        token = token,
+                        userAgent = userAgent,
+                    )
+                }.getOrNull() ?: continue
+
+                val root = parseJsonSafely(body)
+                val candidates = buildList {
+                    root.optJSONObject("js")?.let { js ->
+                        add(js)
+                        js.optJSONObject("account_info")?.let(::add)
+                        js.optJSONObject("user_info")?.let(::add)
+                        js.optJSONObject("profile")?.let(::add)
+                    }
+                    add(root)
+                }
+
+                for (obj in candidates) {
+                    if (obj.optInt("status", 0) == 1 && status == "Active") {
+                        status = "Blocked"
+                    }
+                    if (expiryDate.isBlank()) {
+                        expiryDate = extractExpiryFromJson(obj)
+                    }
+                }
+                if (expiryDate.isNotBlank()) break
             }
         }
 
@@ -580,16 +596,103 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         return result
     }
 
+    private fun extractExpiryFromJson(obj: JSONObject): String {
+        val keys = listOf(
+            "expire_billing_date",
+            "expire_date",
+            "exp_date",
+            "end_date",
+            "tariff_expired_date",
+            "account_end_date",
+            "billing_date",
+            "valid_until",
+            "phone",
+            "expiration",
+            "expiry",
+        )
+        for (key in keys) {
+            if (!obj.has(key) || obj.isNull(key)) continue
+            val raw = obj.optString(key, "").trim()
+            val parsed = formatServerExpiryDate(raw)
+            if (parsed.isNotBlank()) return parsed
+        }
+        val msg = obj.optString("msg", "").trim()
+        if (msg.isNotBlank() && !msg.equals("null", true)) {
+            val fromMsg = extractDatePattern(msg)
+            if (fromMsg.isNotBlank()) return fromMsg
+        }
+        return ""
+    }
+
     private fun formatServerExpiryDate(raw: String): String {
         val cleaned = raw.trim()
-        if (cleaned.isBlank() || cleaned.equals("null", true) || cleaned == "0" || cleaned.startsWith("0000-00-00")) {
+        if (cleaned.isBlank() ||
+            cleaned.equals("null", true) ||
+            cleaned.equals("none", true) ||
+            cleaned == "0" ||
+            cleaned == "-" ||
+            cleaned.startsWith("0000-00-00")
+        ) {
             return ""
+        }
+        if (cleaned.equals("unlimited", true) || cleaned.equals("lifetime", true)) {
+            return "Unlimited"
         }
         val numeric = cleaned.toLongOrNull()
         if (numeric != null && numeric > 100_000_000L) {
             val millis = if (numeric > 99_999_999_999L) numeric else numeric * 1000L
             return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
         }
-        return cleaned
+        val patterns = listOf(
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd",
+            "MMMM d, yyyy, h:mm a",
+            "MMMM d, yyyy, hh:mm a",
+            "MMMM d, yyyy",
+            "MMM d, yyyy, h:mm a",
+            "MMM d, yyyy",
+            "d MMMM yyyy, h:mm a",
+            "d MMMM yyyy",
+            "dd.MM.yyyy HH:mm:ss",
+            "dd.MM.yyyy",
+            "dd/MM/yyyy HH:mm:ss",
+            "dd/MM/yyyy",
+            "dd-MM-yyyy",
+            "yyyy/MM/dd",
+        )
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply { isLenient = true }.parse(cleaned)
+            }.getOrNull()
+            if (parsed != null) {
+                return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(parsed)
+            }
+        }
+        return extractDatePattern(cleaned)
+    }
+
+    private fun extractDatePattern(text: String): String {
+        val iso = Regex("""(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})""").find(text)?.groupValues?.get(1)
+        if (!iso.isNullOrBlank()) {
+            val norm = iso.replace('.', '-').replace('/', '-')
+            val parsed = runCatching { SimpleDateFormat("yyyy-M-d", Locale.US).parse(norm) }.getOrNull()
+            return if (parsed != null) SimpleDateFormat("yyyy-MM-dd", Locale.US).format(parsed) else norm
+        }
+        val dmy = Regex("""(\d{1,2}[-/.]\d{1,2}[-/.]20\d{2})""").find(text)?.groupValues?.get(1)
+        if (!dmy.isNullOrBlank()) {
+            val norm = dmy.replace('.', '-').replace('/', '-')
+            val parsed = runCatching { SimpleDateFormat("d-M-yyyy", Locale.US).parse(norm) }.getOrNull()
+            return if (parsed != null) SimpleDateFormat("yyyy-MM-dd", Locale.US).format(parsed) else norm
+        }
+        val monthName = Regex("""([A-Za-z]{3,9}\s+\d{1,2},?\s+20\d{2})""").find(text)?.groupValues?.get(1)
+        if (!monthName.isNullOrBlank()) {
+            val cleanedMonth = monthName.replace(",", "")
+            for (pat in listOf("MMMM d yyyy", "MMM d yyyy")) {
+                val parsed = runCatching { SimpleDateFormat(pat, Locale.US).parse(cleanedMonth) }.getOrNull()
+                if (parsed != null) return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(parsed)
+            }
+        }
+        return ""
     }
 }

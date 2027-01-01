@@ -207,15 +207,24 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             throw IllegalStateException("Authentication failed ($status)")
         }
 
-        val expRaw = userInfo.optString("exp_date", "").trim()
-        val expTimestamp = if (expRaw.equals("null", true) || expRaw.isBlank()) null else expRaw.toLongOrNull()
+        val expRaw = listOf("exp_date", "exp_timestamp", "expire_date", "end_date", "expiration")
+            .firstOrNull { key ->
+                userInfo.has(key) && !userInfo.isNull(key) && userInfo.optString(key, "").trim().let {
+                    it.isNotBlank() && !it.equals("null", true)
+                }
+            }?.let { userInfo.optString(it, "").trim() }.orEmpty()
+        val expIsExplicitNull = userInfo.has("exp_date") && (userInfo.isNull("exp_date") ||
+            userInfo.optString("exp_date", "").trim().equals("null", true))
+        val expTimestamp = expRaw.toLongOrNull()
         val expDateStr = when {
-            expTimestamp != null && expTimestamp > 0L -> {
+            expTimestamp != null && expTimestamp > 100_000_000L -> {
                 val millis = if (expTimestamp > 99_999_999_999L) expTimestamp else expTimestamp * 1000L
                 SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
             }
-            expRaw.isNotBlank() && !expRaw.equals("null", true) && expRaw != "0" && !expRaw.startsWith("0000-00-00") -> expRaw
-            else -> "Unlimited"
+            expRaw.equals("unlimited", true) || expRaw.equals("lifetime", true) -> "Unlimited"
+            expRaw.isNotBlank() && expRaw != "0" && !expRaw.startsWith("0000-00-00") -> expRaw
+            expIsExplicitNull -> "Unlimited"
+            else -> ""
         }
 
         // Detect preferred live format from allowed_output_formats

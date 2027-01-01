@@ -43,6 +43,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ui.theme.LocalIsDarkTheme
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.VazirmatnFamily
 import kotlin.math.PI
@@ -65,6 +66,7 @@ fun KurdishSignatureBanner(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val isDark = LocalIsDarkTheme.current
     val transition = rememberInfiniteTransition(label = "kurdish_banner_anim")
 
     val wavePhase by transition.animateFloat(
@@ -171,13 +173,23 @@ fun KurdishSignatureBanner(
                             fontSize = 14.5.sp,
                             letterSpacing = 0.2.sp,
                             brush = Brush.linearGradient(
-                                colors = listOf(
-                                    Color(0xFFFFFFFF),
-                                    FlagGold,
-                                    Color(0xFFFFFFFF),
-                                    Color(0xFF4ADE80),
-                                    Color(0xFFFFFFFF),
-                                ),
+                                colors = if (isDark) {
+                                    listOf(
+                                        Color(0xFFFFFFFF),
+                                        FlagGold,
+                                        Color(0xFFFFFFFF),
+                                        Color(0xFF4ADE80),
+                                        Color(0xFFFFFFFF),
+                                    )
+                                } else {
+                                    listOf(
+                                        Color(0xFF0F172A),
+                                        Color(0xFFC8102E),
+                                        Color(0xFF0F172A),
+                                        Color(0xFF15803D),
+                                        Color(0xFF0F172A),
+                                    )
+                                },
                                 start = Offset(shimmerOffset - 200f, 0f),
                                 end = Offset(shimmerOffset + 220f, 0f),
                             ),

@@ -26,6 +26,7 @@ import com.example.data.repository.IptvRepository
 import com.example.localization.AppLanguage
 import com.example.localization.stringsFor
 import com.example.ui.theme.AccentTheme
+import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -349,6 +350,15 @@ class MainViewModel(
             AppLanguage.KURDISH
         }
         setLanguage(next)
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { prefsRepo.setThemeMode(mode) }
+    }
+
+    fun toggleThemeMode() {
+        val next = if (preferences.value.themeMode == ThemeMode.DARK) ThemeMode.LIGHT else ThemeMode.DARK
+        setThemeMode(next)
     }
 
     fun setAccentTheme(theme: AccentTheme) {
