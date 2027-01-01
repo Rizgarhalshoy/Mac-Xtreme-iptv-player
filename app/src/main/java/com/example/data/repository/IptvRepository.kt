@@ -394,9 +394,9 @@ class IptvRepository(
         item.streamUrl
     }
 
-    fun buildPlaybackHeaders(portal: PortalEntity?, userAgent: String): Map<String, String> {
+    fun buildPlaybackHeaders(portal: PortalEntity?, userAgent: String, streamUrl: String = ""): Map<String, String> {
         return if (portal != null && portal.type == PortalType.STALKER) {
-            stalkerClient.buildStreamHeaders(portal, userAgent)
+            stalkerClient.buildStreamHeaders(portal, userAgent, streamUrl)
         } else {
             val smartUa = if (userAgent.isBlank() || userAgent.contains("MAG200", ignoreCase = true)) {
                 "IPTVSmartersPro"

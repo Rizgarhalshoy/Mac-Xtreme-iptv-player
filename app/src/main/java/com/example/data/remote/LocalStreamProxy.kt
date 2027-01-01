@@ -514,6 +514,26 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         }
     }
 
+    private fun stripPlayTokenParam(url: String): String? {
+        if (!url.contains("play_token=", ignoreCase = true)) return null
+        val stripped = url
+            .replace(Regex("""([?&])play_token=[^&]*&""", RegexOption.IGNORE_CASE), "$1")
+            .replace(Regex("""[?&]play_token=[^&]*$""", RegexOption.IGNORE_CASE), "")
+        return stripped.takeIf { it != url && it.isNotBlank() }
+    }
+
+    private fun toggleMacQueryEncoding(url: String): String? {
+        val lower = url.lowercase(Locale.US)
+        if (!lower.contains("mac=")) return null
+        val toggled = when {
+            lower.contains("mac=") && url.contains("%3A", ignoreCase = true) ->
+                url.replace(Regex("""%3A""", RegexOption.IGNORE_CASE), ":")
+            else -> Regex("""(mac=)([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})""")
+                .replace(url) { m -> m.groupValues[1] + m.groupValues[2].replace(":", "%3A") }
+        }
+        return toggled.takeIf { it != url }
+    }
+
     private fun openUpstreamWithFallback(
         startUrl: String,
         baseHeaders: Map<String, String>,
@@ -521,15 +541,37 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         method: String,
         isLikelyVod: Boolean,
     ): UpstreamResult {
-        val fullProfiles = buildRequestProfiles(baseHeaders, isLikelyVod)
+        val lowerStart = startUrl.lowercase(Locale.US)
+        val isPlayPhp = lowerStart.contains("/play/live.php") ||
+            lowerStart.contains("/play/movie.php") ||
+            lowerStart.contains("/play/series.php") ||
+            lowerStart.contains("play_token=")
+
+        val baseProfiles = buildRequestProfiles(baseHeaders, isLikelyVod)
+        val fullProfiles = if (isPlayPhp) {
+            // Protect single-use play_token: hit /play/live.php with clean VLC/FFmpeg headers FIRST (no forced identity encoding)
+            val vlcFirst = baseProfiles.firstOrNull { it.label == "vlc_keepalive" }
+                ?.copy(sendIdentityEncoding = false, useSessionCookies = false)
+            val lavfSecond = baseProfiles.firstOrNull { it.label == "ffmpeg_clean" }
+                ?.copy(sendIdentityEncoding = false, useSessionCookies = false)
+            val rest = baseProfiles.filterNot { it.label == "vlc_keepalive" || it.label == "ffmpeg_clean" }
+            listOfNotNull(vlcFirst, lavfSecond) + rest
+        } else {
+            baseProfiles
+        }
         val fastAltProfiles = fullProfiles.filter {
-            it.label in setOf("full", "no_auth_xua", "vlc_keepalive", "h2_browser")
+            it.label in setOf("vlc_keepalive", "ffmpeg_clean", "no_auth_xua", "h2_browser")
         }.ifEmpty { fullProfiles.take(3) }
 
         val candidateUrls = buildList {
             add(startUrl)
             if (!isLikelyVod) {
                 PortalUrlHelper.buildAlternativeLiveUrls(startUrl).forEach(::add)
+                toggleMacQueryEncoding(startUrl)?.let(::add)
+                stripPlayTokenParam(startUrl)?.let { noTok ->
+                    add(noTok)
+                    PortalUrlHelper.buildAlternativeLiveUrls(noTok).firstOrNull()?.let(::add)
+                }
                 PortalUrlHelper.toggleHttpScheme(startUrl)?.let { toggled ->
                     add(toggled)
                     PortalUrlHelper.buildAlternativeLiveUrls(toggled).firstOrNull()?.let(::add)
@@ -537,7 +579,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             } else {
                 PortalUrlHelper.toggleHttpScheme(startUrl)?.let(::add)
             }
-        }.distinct().take(4)
+        }.distinct().take(6)
 
         val retryableHttpCodes = setOf(
             400, 401, 403, 406, 408, 421, 456, 458,

@@ -424,13 +424,22 @@ fun MpvPlayerSurface(
             // Always clear previous list safely using change-list (avoids comma-splitting bugs in cookies/headers)
             runCatching { mpv.command(arrayOf("change-list", "http-header-fields", "clr", "")) }
             if (!isLoopbackProxy) {
-                val ua = userAgentOverride?.takeIf { it.isNotBlank() }
-                    ?: headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
-                    ?: "VLC/3.0.20 LibVLC/3.0.20"
+                val lowerUrl = cleanUrl.lowercase(Locale.US)
+                val isPlayPhp = lowerUrl.contains("/play/live.php") ||
+                    lowerUrl.contains("/play/movie.php") ||
+                    lowerUrl.contains("/play/series.php") ||
+                    lowerUrl.contains("play_token=")
+                val ua = if (isPlayPhp) {
+                    "VLC/3.0.20 LibVLC/3.0.20"
+                } else {
+                    userAgentOverride?.takeIf { it.isNotBlank() }
+                        ?: headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+                        ?: "VLC/3.0.20 LibVLC/3.0.20"
+                }
                 mpv.setPropertyString("user-agent", ua)
 
-                val referer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-                mpv.setPropertyString("referrer", referer.orEmpty())
+                val referer = if (isPlayPhp) "" else headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value.orEmpty()
+                mpv.setPropertyString("referrer", referer)
 
                 headers.entries
                     .filterNot { (k, v) ->
@@ -438,7 +447,8 @@ fun MpvPlayerSurface(
                             k.equals("User-Agent", true) ||
                             k.equals("Referer", true) ||
                             k.equals("Connection", true) ||
-                            k.equals("Accept-Encoding", true)
+                            k.equals("Accept-Encoding", true) ||
+                            (isPlayPhp && (k.equals("Authorization", true) || k.equals("X-User-Agent", true)))
                     }
                     .forEach { (k, v) ->
                         runCatching {

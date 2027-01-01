@@ -259,10 +259,17 @@ object StreamPlayerEngine {
         }
 
         val isLoopback = attempt.url.startsWith("http://127.0.0.1:", ignoreCase = true)
-        val headers = if (isLoopback) {
-            mapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*")
-        } else {
-            sanitizeHeaders(baseHeaders, attempt.userAgent)
+        val lowerAttempt = attempt.url.lowercase(Locale.US)
+        val isPlayPhpDirect = !isLoopback && (
+            lowerAttempt.contains("/play/live.php") ||
+                lowerAttempt.contains("/play/movie.php") ||
+                lowerAttempt.contains("/play/series.php") ||
+                lowerAttempt.contains("play_token=")
+            )
+        val headers = when {
+            isLoopback -> mapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*")
+            isPlayPhpDirect -> mapOf("User-Agent" to "VLC/3.0.20 LibVLC/3.0.20", "Accept" to "*/*")
+            else -> sanitizeHeaders(baseHeaders, attempt.userAgent)
         }
 
         val dataSourceFactory: DataSource.Factory = if (attempt.useLegacyHttpStack) {

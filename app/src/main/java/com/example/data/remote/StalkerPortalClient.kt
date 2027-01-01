@@ -79,12 +79,24 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         return cookies.entries.joinToString("; ") { (k, v) -> "$k=$v" }
     }
 
-    fun buildStreamHeaders(portal: PortalEntity, userAgent: String): Map<String, String> {
+    fun buildStreamHeaders(portal: PortalEntity, userAgent: String, streamUrl: String = ""): Map<String, String> {
+        val lowerUrl = streamUrl.lowercase(Locale.US)
+        val isPlayPhpOrTokenized = lowerUrl.contains("/play/live.php") ||
+            lowerUrl.contains("/play/movie.php") ||
+            lowerUrl.contains("/play/series.php") ||
+            lowerUrl.contains("play_token=")
+        val baseUrl = endpointCache[portal.id] ?: PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+        val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
+        if (isPlayPhpOrTokenized) {
+            return linkedMapOf(
+                "User-Agent" to "VLC/3.0.20 LibVLC/3.0.20",
+                "Accept" to "*/*",
+                "Cookie" to buildCookieHeader(portal, encodeMac = true, targetUrl = streamUrl.ifBlank { baseUrl }),
+            )
+        }
         val ua = userAgent.ifBlank {
             "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
         }
-        val baseUrl = endpointCache[portal.id] ?: PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
-        val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
         val headers = linkedMapOf(
             "User-Agent" to ua,
             "X-User-Agent" to "Model: MAG254; Link: WiFi",

@@ -536,7 +536,7 @@ class MainViewModel(
                 pushOrReplacePlayer(
                     request.copy(
                         streamUrl = freshUrl,
-                        headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
+                        headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, freshUrl),
                     )
                 )
             }
@@ -786,7 +786,7 @@ class MainViewModel(
                 initialPositionMs = resumeMs,
                 isLive = item.contentType == ContentType.LIVE,
                 epgChannelId = item.epgChannelId,
-                headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
+                headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, resolvedUrl),
             )
             pushOrReplacePlayer(req)
 
