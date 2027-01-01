@@ -127,7 +127,7 @@ object StreamPlayerEngine {
         originalUrl: String,
         baseHeaders: Map<String, String>,
         isLive: Boolean,
-        maxAttempts: Int = 6,
+        maxAttempts: Int = 8,
     ): List<PlaybackAttempt> {
         val cleanOriginal = originalUrl.trim()
         val primaryUa = baseHeaders.entries
@@ -272,11 +272,24 @@ object StreamPlayerEngine {
         val headers = when {
             isLoopback -> mapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*")
             isPlayPhpDirect && hasCfClearance -> sanitizeHeaders(baseHeaders, attempt.userAgent)
-            isPlayPhpDirect -> mapOf("User-Agent" to "VLC/3.0.20 LibVLC/3.0.20", "Accept" to "*/*")
+            isPlayPhpDirect -> linkedMapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*").apply {
+                baseHeaders.entries.firstOrNull { it.key.equals("Cookie", true) && it.value.isNotBlank() }?.let {
+                    put("Cookie", it.value)
+                }
+                baseHeaders.entries.firstOrNull { it.key.equals("Referer", true) && it.value.isNotBlank() }?.let {
+                    put("Referer", it.value)
+                }
+            }
             else -> sanitizeHeaders(baseHeaders, attempt.userAgent)
         }
         val resolvedUa = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: attempt.userAgent
 
+        val useKeepAlivePool = !isLoopback && (
+            hasCfClearance ||
+                attempt.formatHint == StreamFormatHint.HLS ||
+                attempt.formatHint == StreamFormatHint.DASH ||
+                attempt.url.startsWith("https://", true)
+            )
         val dataSourceFactory: DataSource.Factory = if (attempt.useLegacyHttpStack) {
             DefaultHttpDataSource.Factory()
                 .setUserAgent(resolvedUa)
@@ -294,7 +307,7 @@ object StreamPlayerEngine {
                     }
                 )
                 .connectionPool(
-                    if (hasCfClearance) ConnectionPool(4, 30, TimeUnit.SECONDS)
+                    if (useKeepAlivePool) ConnectionPool(4, 20, TimeUnit.SECONDS)
                     else ConnectionPool(0, 1, TimeUnit.SECONDS)
                 )
                 .retryOnConnectionFailure(true)
@@ -312,7 +325,7 @@ object StreamPlayerEngine {
                     DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
                     DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
             )
-            .setTsExtractorTimestampSearchBytes(TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES * 6)
+            .setTsExtractorTimestampSearchBytes(TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES * 10)
 
         val errorPolicy = DefaultLoadErrorHandlingPolicy(4)
 

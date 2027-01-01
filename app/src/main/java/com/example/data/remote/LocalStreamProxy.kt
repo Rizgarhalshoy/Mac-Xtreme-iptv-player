@@ -43,6 +43,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
     data class ProxyTarget(
         val url: String,
         val headers: Map<String, String>,
+        val isPlaylistChild: Boolean = false,
     )
 
     private sealed class UpstreamResult {
@@ -112,6 +113,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         .build()
 
     private val targets = ConcurrentHashMap<String, ProxyTarget>()
+    private val detectedFormats = ConcurrentHashMap<String, String>()
     private val insertionOrder = ArrayDeque<String>()
     private val orderLock = Any()
 
@@ -134,6 +136,16 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
 
     val lastHitCloudflare: Boolean
         get() = lastHitCloudflareRef
+
+    fun getDetectedFormat(proxyUrl: String): String? {
+        val id = extractTargetId(proxyUrl) ?: return null
+        return detectedFormats[id]
+    }
+
+    private fun extractTargetId(url: String): String? {
+        if (!url.contains("/s/")) return null
+        return url.substringAfter("/s/").substringBefore('?').substringBefore('.').takeIf { it.isNotBlank() }
+    }
 
     fun clearLastError() {
         lastErrorRef.set(null)
@@ -160,10 +172,13 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         url: String,
         headers: Map<String, String>,
         clearError: Boolean = true,
+        isPlaylistChild: Boolean = false,
     ): String {
         val clean = url.trim()
         val lower = clean.lowercase(Locale.US)
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+        if ((!lower.startsWith("http://") && !lower.startsWith("https://")) ||
+            lower.startsWith("http://127.0.0.1:")
+        ) {
             return clean
         }
         val activePort = runCatching { ensureStarted() }.getOrElse { return clean }
@@ -173,37 +188,40 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         }
 
         val id = UUID.randomUUID().toString().replace("-", "").take(16)
-        storeTarget(id, ProxyTarget(clean, headers))
+        storeTarget(id, ProxyTarget(clean, headers, isPlaylistChild))
 
         val pathOnly = lower.substringBefore('?').substringBefore('#')
         val ext = when {
-            pathOnly.endsWith(".m3u8") || lower.contains("output=m3u8") || lower.contains("extension=m3u8") -> "m3u8"
-            pathOnly.endsWith(".mpd") || lower.contains("format=mpd") -> "mpd"
-            pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m4v") -> "mp4"
-            pathOnly.endsWith(".mkv") -> "mkv"
-            pathOnly.endsWith(".webm") -> "webm"
-            pathOnly.endsWith(".flv") -> "flv"
-            pathOnly.endsWith(".avi") -> "avi"
-            pathOnly.endsWith(".mov") -> "mov"
-            pathOnly.endsWith(".wmv") || pathOnly.endsWith(".asf") -> "wmv"
-            pathOnly.endsWith(".mpg") || pathOnly.endsWith(".mpeg") || pathOnly.endsWith(".vob") -> "mpg"
-            pathOnly.endsWith(".3gp") -> "3gp"
-            pathOnly.endsWith(".aac") -> "aac"
-            pathOnly.endsWith(".mp3") -> "mp3"
-            pathOnly.endsWith(".flac") -> "flac"
-            pathOnly.endsWith(".ogg") || pathOnly.endsWith(".ogv") -> "ogg"
-            else -> "ts"
+            pathOnly.endsWith(".m3u8") || lower.contains("output=m3u8") || lower.contains("extension=m3u8") -> ".m3u8"
+            pathOnly.endsWith(".ts") || lower.contains("output=ts") || lower.contains("extension=ts") -> ".ts"
+            pathOnly.endsWith(".mpd") || lower.contains("format=mpd") -> ".mpd"
+            pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m4v") -> ".mp4"
+            pathOnly.endsWith(".mkv") -> ".mkv"
+            pathOnly.endsWith(".webm") -> ".webm"
+            pathOnly.endsWith(".flv") -> ".flv"
+            pathOnly.endsWith(".avi") -> ".avi"
+            pathOnly.endsWith(".mov") -> ".mov"
+            pathOnly.endsWith(".wmv") || pathOnly.endsWith(".asf") -> ".wmv"
+            pathOnly.endsWith(".mpg") || pathOnly.endsWith(".mpeg") || pathOnly.endsWith(".vob") -> ".mpg"
+            pathOnly.endsWith(".3gp") -> ".3gp"
+            pathOnly.endsWith(".aac") -> ".aac"
+            pathOnly.endsWith(".mp3") -> ".mp3"
+            pathOnly.endsWith(".flac") -> ".flac"
+            pathOnly.endsWith(".ogg") || pathOnly.endsWith(".ogv") -> ".ogg"
+            // Do NOT append a fake .ts extension — let Media3 inspect Content-Type header directly!
+            else -> ""
         }
-        return "http://127.0.0.1:$activePort/s/$id.$ext"
+        return "http://127.0.0.1:$activePort/s/$id$ext"
     }
 
     private fun storeTarget(id: String, target: ProxyTarget) {
         targets[id] = target
         synchronized(orderLock) {
             insertionOrder.addLast(id)
-            while (insertionOrder.size > 300) {
+            while (insertionOrder.size > 2500) {
                 val old = insertionOrder.removeFirst()
                 targets.remove(old)
+                detectedFormats.remove(old)
             }
         }
     }
@@ -211,6 +229,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             sock.soTimeout = 35_000
+            runCatching { sock.tcpNoDelay = true }
             val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
             val out = BufferedOutputStream(sock.getOutputStream())
 
@@ -252,7 +271,14 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             }
 
             val upstream = runCatching {
-                openUpstreamWithFallback(target.url, target.headers, rangeHeader, method, isLikelyVod)
+                openUpstreamWithFallback(
+                    startUrl = target.url,
+                    baseHeaders = target.headers,
+                    rangeHeader = rangeHeader,
+                    method = method,
+                    isLikelyVod = isLikelyVod,
+                    isPlaylistChild = target.isPlaylistChild,
+                )
             }.getOrElse { err ->
                 val host = runCatching { target.url.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
                 val msg = "${err::class.java.simpleName}: ${err.message.orEmpty()}"
@@ -274,6 +300,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                             cookieJarRef?.markCloudflareHost(upstream.finalUrl)
                         }
                         streamResponseBody(
+                            targetId = id,
                             code = resp.code,
                             message = resp.message.ifBlank { "OK" },
                             contentType = resp.header("Content-Type").orEmpty(),
@@ -291,6 +318,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 is UpstreamResult.RawConn -> {
                     try {
                         streamResponseBody(
+                            targetId = id,
                             code = upstream.conn.responseCode,
                             message = upstream.conn.responseMessage.orEmpty().ifBlank { "OK" },
                             contentType = upstream.conn.contentType.orEmpty(),
@@ -313,6 +341,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
     }
 
     private fun streamResponseBody(
+        targetId: String,
         code: Int,
         message: String,
         contentType: String,
@@ -415,12 +444,29 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             return
         }
 
-        val isM3u8 = headText.startsWith("#EXTM3U", ignoreCase = true) ||
-            contentType.contains("mpegurl", ignoreCase = true) ||
-            finalUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+        val looksBinaryTs = sniffLen >= 1 && (sniffBytes[0].toInt() and 0xFF) == 0x47
+        val looksBinaryMp4 = sniffLen >= 8 &&
+            sniffBytes[4] == 'f'.code.toByte() &&
+            sniffBytes[5] == 't'.code.toByte() &&
+            sniffBytes[6] == 'y'.code.toByte() &&
+            sniffBytes[7] == 'p'.code.toByte()
+        val looksBinaryMkv = sniffLen >= 4 &&
+            (sniffBytes[0].toInt() and 0xFF) == 0x1A &&
+            (sniffBytes[1].toInt() and 0xFF) == 0x45 &&
+            (sniffBytes[2].toInt() and 0xFF) == 0xDF &&
+            (sniffBytes[3].toInt() and 0xFF) == 0xA3
+        val looksBinaryMedia = looksBinaryTs || looksBinaryMp4 || looksBinaryMkv
+
+        val isM3u8 = !looksBinaryMedia && (
+            headText.startsWith("#EXTM3U", ignoreCase = true) ||
+                headText.startsWith("#EXT-X-", ignoreCase = true) ||
+                headText.startsWith("#EXTINF:", ignoreCase = true)
+            )
 
         if (isM3u8) {
-            val playlistText = buffered.readBytes().toString(Charsets.UTF_8)
+            detectedFormats[targetId] = "HLS"
+            val playlistBytes = readBoundedBytes(buffered, maxBytes = 4 * 1024 * 1024)
+            val playlistText = playlistBytes.toString(Charsets.UTF_8)
             if (playlistText.isBlank()) {
                 val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
                 val msg = "Empty HLS playlist from $host"
@@ -443,7 +489,28 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             return
         }
 
-        val resolvedContentType = resolveContentType(contentType, finalUrl)
+        val resolvedContentType = when {
+            looksBinaryTs -> {
+                detectedFormats[targetId] = "MPEG_TS"
+                "video/mp2t"
+            }
+            looksBinaryMp4 -> {
+                detectedFormats[targetId] = "PROGRESSIVE"
+                "video/mp4"
+            }
+            looksBinaryMkv -> {
+                detectedFormats[targetId] = "PROGRESSIVE"
+                "video/x-matroska"
+            }
+            else -> resolveContentType(contentType, finalUrl).also { resolved ->
+                when {
+                    resolved.contains("dash+xml", true) -> detectedFormats[targetId] = "DASH"
+                    resolved.contains("mpegurl", true) -> detectedFormats[targetId] = "HLS"
+                    resolved.contains("mp2t", true) -> detectedFormats[targetId] = "MPEG_TS"
+                    resolved.startsWith("video/") -> detectedFormats[targetId] = "PROGRESSIVE"
+                }
+            }
+        }
         val headerStr = buildString {
             append("HTTP/1.1 $code $message\r\n")
             append("Content-Type: $resolvedContentType\r\n")
@@ -600,6 +667,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         rangeHeader: String?,
         method: String,
         isLikelyVod: Boolean,
+        isPlaylistChild: Boolean = false,
     ): UpstreamResult {
         val baseProfiles = buildRequestProfiles(baseHeaders, isLikelyVod)
         val vlcClean = baseProfiles.firstOrNull { it.label == "vlc_keepalive" }
@@ -668,12 +736,13 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 add(startUrl)
             } else {
                 add(startUrl)
-                if (!isLikelyVod) {
-                    PortalUrlHelper.buildAlternativeLiveUrls(startUrl).firstOrNull()?.let(::add)
+                // Do NOT silently swap .m3u8 <-> .ts inside the proxy (causes MediaSource mismatch in ExoPlayer!).
+                // Let StreamPlayerEngine / PlayerScreen own container-format URL switching cleanly.
+                if (!isPlaylistChild) {
+                    toggledScheme?.let(::add)
                 }
-                toggledScheme?.let(::add)
             }
-        }.distinct().take(3)
+        }.distinct().take(2)
 
         val isKnownCfHost = cookieJarRef?.isCloudflareHost(startUrl) == true || hasVerifiedSession
         val lowerStart = startUrl.lowercase(Locale.US)
@@ -685,8 +754,8 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 lowerStart.contains("play_token=")
             )
 
-        // Disciplined 4-profile sequence works on XUI.ONE, Xtream-UI, Flussonic, Ministra & Cloudflare hosts
-        // without triggering Cloudflare 429/520 rate-limit bursts or burning one-time Stalker play tokens.
+        // Disciplined profile sequence works on XUI.ONE, Xtream-UI, Flussonic, Ministra & Cloudflare hosts
+        // without triggering rate-limit bursts or burning one-time Stalker play tokens.
         fun buildProfilesForUrl(candidateUrl: String, isPrimaryUrl: Boolean): List<RequestProfile> {
             val isHttps = candidateUrl.startsWith("https://", ignoreCase = true)
             return if (isPrimaryUrl) {
@@ -699,8 +768,9 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                         if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
                         vlcClean?.let(::add)
                     } else {
-                        vlcClean?.let(::add)
+                        // Honor configured / IPTVSmartersPro User-Agent first for Xtream/M3U compatibility!
                         fullStb?.let(::add)
+                        vlcClean?.let(::add)
                         if (isHttps && h2Browser != null && browserCfH2 == null) {
                             add(h2Browser)
                         } else if (magStb != null) {
@@ -712,7 +782,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     if (isKnownCfHost && isHttps && h2Browser != null && none { it.label == "h2_browser" }) {
                         add(h2Browser)
                     }
-                }.distinctBy { it.label }.take(4).ifEmpty { baseProfiles.take(3) }
+                }.distinctBy { it.label }.take(if (isPlaylistChild) 2 else 4).ifEmpty { baseProfiles.take(3) }
             } else {
                 buildList {
                     if (isHttps && browserCfH2 != null) add(browserCfH2)
@@ -963,6 +1033,20 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         throw IllegalStateException("Too many stream redirects")
     }
 
+    private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+        val baos = java.io.ByteArrayOutputStream(8192)
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val read = runCatching { stream.read(buf, 0, toRead) }.getOrDefault(-1)
+            if (read <= 0) break
+            baos.write(buf, 0, read)
+            total += read
+        }
+        return baos.toByteArray()
+    }
+
     private fun rewriteHlsPlaylist(
         playlist: String,
         baseUrl: String,
@@ -977,15 +1061,16 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 line.isEmpty() -> rawLine
                 line.startsWith("#") -> {
                     uriAttrRegex.replace(rawLine) { match ->
-                        val rel = match.groupValues[1]
+                        val rel = match.groupValues[1].trim().replace(" ", "%20")
                         val abs = baseHttpUrl?.resolve(rel)?.toString() ?: rel
-                        val proxied = register(abs, headers, clearError = false)
+                        val proxied = register(abs, headers, clearError = false, isPlaylistChild = true)
                         """URI="$proxied""""
                     }
                 }
                 else -> {
-                    val abs = baseHttpUrl?.resolve(line)?.toString() ?: line
-                    register(abs, headers, clearError = false)
+                    val safeLine = line.replace(" ", "%20")
+                    val abs = baseHttpUrl?.resolve(safeLine)?.toString() ?: safeLine
+                    register(abs, headers, clearError = false, isPlaylistChild = true)
                 }
             }
         }

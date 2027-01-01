@@ -361,9 +361,12 @@ object PortalUrlHelper {
      */
     fun cleanStalkerCmdUrl(rawCmd: String, portalOrigin: String? = null): String {
         var cleaned = rawCmd
+            .replace("\r", "")
+            .replace("\n", "")
             .trim()
             .trim('"', '\'')
             .replace("\\/", "/")
+            .replace("\\u0026", "&")
         // Strip repeated prefixes like "ffmpeg http://..." or "auto ffrt2 http://..."
         var previous: String
         do {
@@ -375,13 +378,15 @@ object PortalUrlHelper {
                 .trim('"', '\'')
         } while (cleaned != previous)
 
-        // Resolve localhost / 0.0.0.0 / relative URLs returned by Ministra/Stalker panels
+        // Resolve localhost / 0.0.0.0 / protocol-relative / relative URLs returned by Ministra/Stalker panels
         val origin = portalOrigin?.trimEnd('/')
         if (!origin.isNullOrBlank()) {
+            val scheme = if (origin.startsWith("https://", ignoreCase = true)) "https:" else "http:"
             val loopbackRegex = Regex("""^https?://(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(/.*)?$""", RegexOption.IGNORE_CASE)
             val match = loopbackRegex.matchEntire(cleaned)
             cleaned = when {
                 match != null -> origin + match.groupValues[3].ifBlank { "/" }
+                cleaned.startsWith("//") -> "$scheme$cleaned"
                 cleaned.startsWith("/") -> "$origin$cleaned"
                 else -> cleaned
             }

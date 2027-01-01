@@ -180,7 +180,13 @@ fun PlayerScreen(
         when (engineMode) {
             PlayerEngineMode.MPV -> ActiveEngine.MPV
             PlayerEngineMode.EXO -> ActiveEngine.EXO
-            PlayerEngineMode.AUTO -> ActiveEngine.MPV
+            PlayerEngineMode.AUTO -> {
+                if (StreamPlayerEngine.isVlcOnlyFormat(request.streamUrl)) {
+                    ActiveEngine.MPV
+                } else {
+                    ActiveEngine.EXO
+                }
+            }
         }
     }
 
@@ -213,6 +219,9 @@ fun PlayerScreen(
     val activeStreamUrl = currentAttempt.url
     var bypassProxyForMpv by remember(request.streamUrl, effectiveReloadKey) { mutableStateOf(false) }
     var bypassProxyForExo by remember(request.streamUrl, effectiveReloadKey) { mutableStateOf(false) }
+    var detectedFormatOverride by remember(request.streamUrl, attemptIndex, effectiveReloadKey) {
+        mutableStateOf<com.example.ui.player.StreamFormatHint?>(null)
+    }
     var mpvPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, bypassProxyForMpv) {
         mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForMpv) currentAttempt.url else null)
     }
@@ -342,11 +351,51 @@ fun PlayerScreen(
             return
         }
 
-        // If the local proxy hit SocketException / Connection reset / EOF / Cloudflare 520-526, try engine directly!
+        // Instant switch to ExoPlayer if libmpv failed to load or initialize on this device
+        val isMpvInitFailure = errorMessage.contains("mpv init failed", ignoreCase = true) ||
+            errorMessage.contains("UnsatisfiedLinkError", ignoreCase = true) ||
+            errorMessage.contains("MPVLib", ignoreCase = true)
+        if (activeEngine == ActiveEngine.MPV && isMpvInitFailure && engineMode == PlayerEngineMode.AUTO && !hasTriedOtherEngine) {
+            switchToOtherEngine("→ ExoPlayer Pro")
+            return
+        }
+
+        // If proxy sniffed a different actual stream format (e.g. HLS behind .ts or TS behind .m3u8), apply it immediately!
+        if (activeEngine == ActiveEngine.EXO && !bypassProxyForExo && localStreamProxy != null) {
+            val activeProxyUrl = exoPlayableUrl
+            val sniffed = activeProxyUrl?.let { localStreamProxy.getDetectedFormat(it) }
+            val mappedHint = when (sniffed) {
+                "HLS" -> com.example.ui.player.StreamFormatHint.HLS
+                "MPEG_TS" -> com.example.ui.player.StreamFormatHint.MPEG_TS
+                "DASH" -> com.example.ui.player.StreamFormatHint.DASH
+                "PROGRESSIVE" -> com.example.ui.player.StreamFormatHint.PROGRESSIVE
+                else -> null
+            }
+            val isParseErr = errorMessage.contains("Unsupported stream format", true) ||
+                errorMessage.contains("PARSING", true) ||
+                errorMessage.contains("UnrecognizedInputFormat", true) ||
+                errorMessage.contains("EXTM3U", true)
+            if (isParseErr && mappedHint != null && mappedHint != (detectedFormatOverride ?: currentAttempt.formatHint)) {
+                detectedFormatOverride = mappedHint
+                playbackError = null
+                isBuffering = true
+                hasRenderedVideoFrame = false
+                recoveryLabel = "Format → ${mappedHint.name}"
+                return
+            }
+        }
+
+        // If the local proxy hit SocketException / Connection reset / EOF / HTTP 400/403/502 / Cloudflare 520-526, try engine directly!
         val isResetOrProxyFailure = detailedMessage.contains("Connection reset", ignoreCase = true) ||
             detailedMessage.contains("SocketException", ignoreCase = true) ||
             detailedMessage.contains("EOFException", ignoreCase = true) ||
             detailedMessage.contains("Unexpected end of stream", ignoreCase = true) ||
+            detailedMessage.contains("Stream entry expired", ignoreCase = true) ||
+            detailedMessage.contains("Empty body", ignoreCase = true) ||
+            detailedMessage.contains("Empty stream body", ignoreCase = true) ||
+            detailedMessage.contains("HTTP 502", ignoreCase = true) ||
+            detailedMessage.contains("HTTP 403", ignoreCase = true) ||
+            detailedMessage.contains("HTTP 400", ignoreCase = true) ||
             detailedMessage.contains("Cloudflare", ignoreCase = true) ||
             listOf("520", "521", "522", "523", "524", "525", "526").any { detailedMessage.contains(it) }
         if (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv && localStreamProxy != null && isResetOrProxyFailure) {
@@ -368,10 +417,13 @@ fun PlayerScreen(
             return
         }
 
-        // Auto-refresh stale Stalker play_token/create_link once on HTTP 520-526 / 403 / 401 / 456 / 458
-        val isServerOrTokenError = listOf("520", "521", "522", "523", "524", "525", "526", "403", "401", "456", "458", "token")
+        // Auto-refresh stale Stalker play_token/create_link once on HTTP 520-526 / 403 / 404 / 401 / 456 / 458
+        val isServerOrTokenError = listOf("520", "521", "522", "523", "524", "525", "526", "403", "404", "401", "456", "458", "token")
             .any { detailedMessage.contains(it, ignoreCase = true) }
-        val isTokenizedStalker = request.cmd.isNotBlank() && StreamPlayerEngine.requiresCookieHeader(request.headers)
+        val isTokenizedStalker = request.cmd.isNotBlank() && (
+            StreamPlayerEngine.requiresCookieHeader(request.headers) ||
+                request.streamUrl.contains("play_token=", ignoreCase = true)
+            )
         if (isTokenizedStalker && isServerOrTokenError && !hasAutoRefreshedStalkerLink && onRefreshStreamLink != null) {
             hasAutoRefreshedStalkerLink = true
             localStreamProxy?.clearLastError()
@@ -423,10 +475,10 @@ fun PlayerScreen(
         playbackError = detailedMessage
     }
 
-    // Black-Screen Watchdog: if no video frame renders within 11s, auto-switch SW decoder -> other engine!
+    // Black-Screen Watchdog: if no video frame renders within 13s, auto-switch SW decoder -> other engine!
     LaunchedEffect(request.streamUrl, activeEngine, activeDecoder, attemptIndex, effectiveReloadKey, hasRenderedVideoFrame) {
         if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
-        delay(11_000L)
+        delay(13_000L)
         if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
         when {
             !hasTriedSwFallback && activeDecoder != DecoderMode.SW -> {
@@ -620,8 +672,11 @@ fun PlayerScreen(
             ActiveEngine.EXO -> {
                 val resolvedExoUrl = exoPlayableUrl
                 if (resolvedExoUrl != null) {
-                    val proxiedAttempt = remember(currentAttempt, resolvedExoUrl) {
-                        currentAttempt.copy(url = resolvedExoUrl)
+                    val proxiedAttempt = remember(currentAttempt, resolvedExoUrl, detectedFormatOverride) {
+                        currentAttempt.copy(
+                            url = resolvedExoUrl,
+                            formatHint = detectedFormatOverride ?: currentAttempt.formatHint,
+                        )
                     }
                     ExoPlayerSurface(
                         okHttpClient = okHttpClient,

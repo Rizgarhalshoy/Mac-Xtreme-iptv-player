@@ -157,6 +157,8 @@ fun KurdStbApp(
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val currentOverlay by viewModel.currentOverlay.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
+    val syncStatusText by viewModel.syncStatusText.collectAsStateWithLifecycle()
+    val isLoadingCategory by viewModel.isLoadingCategory.collectAsStateWithLifecycle()
     val syncError by viewModel.syncError.collectAsStateWithLifecycle()
     val isResolvingStream by viewModel.isResolvingStream.collectAsStateWithLifecycle()
     val portalDialog by viewModel.portalDialog.collectAsStateWithLifecycle()
@@ -343,6 +345,7 @@ fun KurdStbApp(
                                                 favorites = favorites,
                                                 watchHistory = watchHistory,
                                                 isSyncing = isSyncing,
+                                                syncStatusText = syncStatusText,
                                                 isDarkTheme = isDarkTheme,
                                                 onToggleTheme = viewModel::toggleThemeMode,
                                                 onToggleLanguage = viewModel::toggleLanguage,
@@ -378,6 +381,9 @@ fun KurdStbApp(
                                                 onPlayChannel = { viewModel.playStreamItem(context, it) },
                                                 onToggleFavorite = viewModel::toggleFavorite,
                                                 onAddPortal = { viewModel.openAddPortalDialog() },
+                                                isSyncing = isSyncing,
+                                                isLoadingCategory = isLoadingCategory,
+                                                syncStatusText = syncStatusText,
                                             )
 
                                             MainTab.MOVIES -> VodGridScreen(
@@ -392,6 +398,9 @@ fun KurdStbApp(
                                                 onSortChange = viewModel::setMovieSort,
                                                 onItemClick = viewModel::openMediaDetail,
                                                 onAddPortal = { viewModel.openAddPortalDialog() },
+                                                isSyncing = isSyncing,
+                                                isLoadingCategory = isLoadingCategory,
+                                                syncStatusText = syncStatusText,
                                             )
 
                                             MainTab.SERIES -> VodGridScreen(
@@ -406,6 +415,9 @@ fun KurdStbApp(
                                                 onSortChange = viewModel::setSeriesSort,
                                                 onItemClick = viewModel::openMediaDetail,
                                                 onAddPortal = { viewModel.openAddPortalDialog() },
+                                                isSyncing = isSyncing,
+                                                isLoadingCategory = isLoadingCategory,
+                                                syncStatusText = syncStatusText,
                                             )
 
                                             MainTab.GUIDE -> EpgGuideScreen(

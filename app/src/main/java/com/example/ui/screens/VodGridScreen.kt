@@ -65,6 +65,9 @@ fun VodGridScreen(
     onSortChange: (VodSortMode) -> Unit,
     onItemClick: (StreamItemEntity) -> Unit,
     onAddPortal: () -> Unit,
+    isSyncing: Boolean = false,
+    isLoadingCategory: Boolean = false,
+    syncStatusText: String = "",
 ) {
     val strings = LocalAppStrings.current
     val isSeries = contentType == ContentType.SERIES
@@ -89,6 +92,23 @@ fun VodGridScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        if (isSyncing || isLoadingCategory) {
+            androidx.compose.material3.LinearProgressIndicator(
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = ObsidianSurfaceElevated,
+                modifier = Modifier.fillMaxWidth().height(3.dp),
+            )
+            if (syncStatusText.isNotBlank()) {
+                Text(
+                    text = syncStatusText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -165,7 +185,7 @@ fun VodGridScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        if (items.isEmpty()) {
+        if (items.isEmpty() && categories.isEmpty() && !isSyncing) {
             Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                 EmptySectionCard(
                     icon = if (isSeries) Icons.Rounded.VideoLibrary else Icons.Rounded.Movie,
@@ -174,6 +194,10 @@ fun VodGridScreen(
                     actionLabel = strings.addPortal,
                     onAction = onAddPortal,
                 )
+            }
+        } else if (filtered.isEmpty() && (isSyncing || isLoadingCategory)) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                androidx.compose.material3.CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
             }
         } else if (filtered.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {

@@ -77,7 +77,11 @@ object M3uParser {
                     }
 
                     hasPending -> {
-                        val url = line
+                        val url = line.substringBefore('|').trim()
+                        if (url.isBlank()) {
+                            hasPending = false
+                            return@forEach
+                        }
                         val contentType = detectContentType(pendingGroup, url)
                         val remoteId = stableHash("$contentType|$pendingName|$url")
                         val categoryKey = contentType to pendingGroup

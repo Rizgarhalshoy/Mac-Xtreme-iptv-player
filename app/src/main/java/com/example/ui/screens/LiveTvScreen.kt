@@ -104,6 +104,9 @@ fun LiveTvScreen(
     onPlayChannel: (StreamItemEntity) -> Unit,
     onToggleFavorite: (StreamItemEntity) -> Unit,
     onAddPortal: () -> Unit,
+    isSyncing: Boolean = false,
+    isLoadingCategory: Boolean = false,
+    syncStatusText: String = "",
 ) {
     val strings = LocalAppStrings.current
     val isKurdish = LocalAppLanguage.current == AppLanguage.KURDISH
@@ -199,7 +202,7 @@ fun LiveTvScreen(
         }
     }
 
-    if (streams.isEmpty()) {
+    if (streams.isEmpty() && categories.isEmpty() && !isSyncing) {
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
                 modifier = Modifier
@@ -229,6 +232,23 @@ fun LiveTvScreen(
     if (showingCategories) {
         // ===== CATEGORIES GRID / LIST VIEW =====
         Column(modifier = Modifier.fillMaxSize()) {
+            if (isSyncing || isLoadingCategory) {
+                LinearProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = ObsidianSurfaceElevated,
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                )
+                if (syncStatusText.isNotBlank()) {
+                    Text(
+                        text = syncStatusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -371,7 +391,20 @@ fun LiveTvScreen(
 
             Spacer(Modifier.height(10.dp))
 
-            if (filteredStreams.isEmpty()) {
+            if (isSyncing || isLoadingCategory) {
+                LinearProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = ObsidianSurfaceElevated,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(3.dp),
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+
+            if (filteredStreams.isEmpty() && (isSyncing || isLoadingCategory)) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
+            } else if (filteredStreams.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                     EmptySectionCard(
                         icon = if (selectedCategoryId == "FAV") Icons.Rounded.StarBorder else Icons.Rounded.LiveTv,

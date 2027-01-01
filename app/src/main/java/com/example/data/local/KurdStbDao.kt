@@ -38,6 +38,12 @@ interface KurdStbDao {
     @Query("DELETE FROM categories WHERE portalId = :portalId")
     suspend fun deleteCategoriesForPortal(portalId: Long)
 
+    @Query("DELETE FROM categories WHERE portalId = :portalId AND contentType = :type")
+    suspend fun deleteCategoriesForPortalAndType(portalId: Long, type: ContentType)
+
+    @Query("SELECT remoteId FROM categories WHERE portalId = :portalId AND contentType = :type AND isLocked = 1")
+    suspend fun getLockedCategoryRemoteIds(portalId: Long, type: ContentType): List<String>
+
     @Query("UPDATE categories SET isLocked = :locked WHERE id = :categoryId")
     suspend fun setCategoryLocked(categoryId: Long, locked: Boolean)
 
@@ -57,11 +63,20 @@ interface KurdStbDao {
     @Query("SELECT remoteId FROM stream_items WHERE portalId = :portalId AND contentType = :type AND isFavorite = 1")
     suspend fun getFavoriteRemoteIds(portalId: Long, type: ContentType): List<String>
 
+    @Query("SELECT COUNT(*) FROM stream_items WHERE portalId = :portalId AND contentType = :type AND categoryId = :categoryId")
+    suspend fun countStreamsForCategory(portalId: Long, type: ContentType, categoryId: String): Int
+
+    @Query("SELECT COUNT(*) FROM stream_items WHERE portalId = :portalId AND contentType = :type")
+    suspend fun countStreamsForType(portalId: Long, type: ContentType): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertStreams(items: List<StreamItemEntity>)
 
     @Query("DELETE FROM stream_items WHERE portalId = :portalId")
     suspend fun deleteStreamsForPortal(portalId: Long)
+
+    @Query("DELETE FROM stream_items WHERE portalId = :portalId AND contentType = :type")
+    suspend fun deleteStreamsForPortalAndType(portalId: Long, type: ContentType)
 
     @Query("UPDATE stream_items SET isFavorite = :favorite WHERE id = :itemId")
     suspend fun setFavorite(itemId: Long, favorite: Boolean)
@@ -79,6 +94,45 @@ interface KurdStbDao {
     )
 
     @Transaction
+    suspend fun replacePortalCategories(
+        portalId: Long,
+        categories: List<CategoryEntity>,
+    ) {
+        deleteCategoriesForPortal(portalId)
+        if (categories.isNotEmpty()) {
+            categories.chunked(500).forEach { chunk ->
+                insertCategories(chunk)
+            }
+        }
+    }
+
+    @Transaction
+    suspend fun replacePortalCategoriesForType(
+        portalId: Long,
+        type: ContentType,
+        categories: List<CategoryEntity>,
+    ) {
+        deleteCategoriesForPortalAndType(portalId, type)
+        if (categories.isNotEmpty()) {
+            categories.chunked(500).forEach { chunk ->
+                insertCategories(chunk)
+            }
+        }
+    }
+
+    @Transaction
+    suspend fun replacePortalStreamsForType(
+        portalId: Long,
+        type: ContentType,
+        streams: List<StreamItemEntity>,
+    ) {
+        deleteStreamsForPortalAndType(portalId, type)
+        streams.chunked(1000).forEach { chunk ->
+            insertStreams(chunk)
+        }
+    }
+
+    @Transaction
     suspend fun replacePortalCatalog(
         portalId: Long,
         categories: List<CategoryEntity>,
@@ -87,9 +141,11 @@ interface KurdStbDao {
         deleteCategoriesForPortal(portalId)
         deleteStreamsForPortal(portalId)
         if (categories.isNotEmpty()) {
-            insertCategories(categories)
+            categories.chunked(500).forEach { chunk ->
+                insertCategories(chunk)
+            }
         }
-        streams.chunked(500).forEach { chunk ->
+        streams.chunked(1000).forEach { chunk ->
             insertStreams(chunk)
         }
     }

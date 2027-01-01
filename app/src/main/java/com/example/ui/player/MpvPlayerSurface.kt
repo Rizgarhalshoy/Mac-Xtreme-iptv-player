@@ -92,10 +92,10 @@ class MpvPlayerController(internal val mpv: MPVLib) {
         }
     }
 
-    fun applyDecoderMode(decoderMode: DecoderMode) {
+    fun applyDecoderMode(decoderMode: DecoderMode, useTextureView: Boolean = false) {
         val hwdec = when (decoderMode) {
-            DecoderMode.HW_PLUS -> "mediacodec,mediacodec-copy,auto-safe"
-            DecoderMode.HW -> "mediacodec,auto-safe"
+            DecoderMode.HW_PLUS -> if (useTextureView) "mediacodec-copy,auto-safe" else "mediacodec,mediacodec-copy,auto-safe"
+            DecoderMode.HW -> if (useTextureView) "mediacodec-copy,auto-safe" else "mediacodec,auto-safe"
             DecoderMode.SW -> "no"
         }
         runCatching {
@@ -149,8 +149,8 @@ fun MpvPlayerSurface(
             val mpv = MPVLib.create(context.applicationContext)
                 ?: error("MPVLib returned null during initialization")
             val hwdec = when (decoderMode) {
-                DecoderMode.HW_PLUS -> "mediacodec,mediacodec-copy,auto-safe"
-                DecoderMode.HW -> "mediacodec,auto-safe"
+                DecoderMode.HW_PLUS -> if (useTextureView) "mediacodec-copy,auto-safe" else "mediacodec,mediacodec-copy,auto-safe"
+                DecoderMode.HW -> if (useTextureView) "mediacodec-copy,auto-safe" else "mediacodec,auto-safe"
                 DecoderMode.SW -> "no"
             }
             val cacheBytes = when (bufferProfile) {
@@ -165,7 +165,7 @@ fun MpvPlayerSurface(
                 BufferProfile.STABLE -> "40"
                 BufferProfile.ULTRA_4K -> "60"
             }
-            // Universal video output: lowest-res legacy formats up to 4K 120fps HDR / HEVC / AV1
+            // Universal video output: lowest-res legacy formats up to 4K HDR / HEVC / AV1
             mpv.setOptionString("vo", "gpu")
             mpv.setOptionString("gpu-context", "android")
             mpv.setOptionString("opengl-es", "yes")
@@ -177,8 +177,7 @@ fun MpvPlayerSurface(
             mpv.setOptionString("video-sync", "audio")
             mpv.setOptionString("framedrop", "vo")
             mpv.setOptionString("profile", "fast")
-            // HDR10 / HLG / Dolby-compatible tone mapping safe across low-end & flagship GPUs
-            mpv.setOptionString("target-colorspace-hint", "yes")
+            // Safe tone mapping across low-end GPUs, TV boxes, and non-HDR displays
             mpv.setOptionString("tone-mapping", "auto")
             mpv.setOptionString("hdr-compute-peak", "no")
             mpv.setOptionString("dither-depth", "auto")
@@ -189,7 +188,6 @@ fun MpvPlayerSurface(
             mpv.setOptionString("force-window", "yes")
             mpv.setOptionString("keep-open", "no")
             mpv.setOptionString("ytdl", "no")
-            mpv.setOptionString("subs-fallback", "yes")
             mpv.setOptionString("sub-auto", "fuzzy")
             mpv.setOptionString("sub-fix-timing", "yes")
             mpv.setOptionString("blend-subtitles", "no")
@@ -201,12 +199,13 @@ fun MpvPlayerSurface(
             mpv.setOptionString("demuxer-readahead-secs", readaheadSecs)
             mpv.setOptionString("demuxer-max-bytes", "$cacheBytes")
             mpv.setOptionString("demuxer-max-back-bytes", "${cacheBytes / 2}")
-            mpv.setOptionString("demuxer-lavf-probesize", "1000000")
-            mpv.setOptionString("demuxer-lavf-analyzeduration", "1.5")
-            mpv.setOptionString("demuxer-lavf-o", "fflags=+genpts+discardcorrupt+igndts,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+            mpv.setOptionString("demuxer-lavf-probesize", "5000000")
+            mpv.setOptionString("demuxer-lavf-analyzeduration", "3")
+            // Only demuxer flags belong in demuxer-lavf-o (protocol reconnect options break HLS/MP4/proxy!)
+            mpv.setOptionString("demuxer-lavf-o", "fflags=+genpts+discardcorrupt+igndts")
             mpv.setOptionString("hls-bitrate", "max")
             mpv.setOptionString("rtsp-transport", "tcp")
-            mpv.setOptionString("network-timeout", "18")
+            mpv.setOptionString("network-timeout", "20")
             mpv.init()
             mpv.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             mpv.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
@@ -222,6 +221,7 @@ fun MpvPlayerSurface(
     }
 
     val mpv = mpvState.getOrNull()
+    val mpvAlive = remember(mpv) { booleanArrayOf(mpv != null) }
 
     LaunchedEffect(mpvState.exceptionOrNull()) {
         mpvState.exceptionOrNull()?.let { err ->
@@ -239,8 +239,8 @@ fun MpvPlayerSurface(
         controller?.applyAspectRatio(aspectRatioMode)
     }
 
-    LaunchedEffect(controller, decoderMode) {
-        controller?.applyDecoderMode(decoderMode)
+    LaunchedEffect(controller, decoderMode, useTextureView) {
+        controller?.applyDecoderMode(decoderMode, useTextureView)
     }
 
     // Track last error log from libmpv
@@ -248,6 +248,8 @@ fun MpvPlayerSurface(
 
     DisposableEffect(mpv) {
         if (mpv == null) return@DisposableEffect onDispose {}
+        surfaceAttached = false
+        mpvAlive[0] = true
 
         var lastPosMs = 0L
         var lastDurMs = 0L
@@ -414,7 +416,9 @@ fun MpvPlayerSurface(
 
         onDispose {
             isDisposed = true
+            mpvAlive[0] = false
             mainHandler.removeCallbacksAndMessages(null)
+            runCatching { mpv.command(arrayOf("stop")) }
             runCatching { mpv.removeObserver(observer) }
             runCatching { mpv.removeLogObserver(logObserver) }
             runCatching { mpv.detachSurface() }
@@ -441,16 +445,12 @@ fun MpvPlayerSurface(
                     lowerUrl.contains("/play/movie.php") ||
                     lowerUrl.contains("/play/series.php") ||
                     lowerUrl.contains("play_token=")
-                val ua = if (isPlayPhp) {
-                    "VLC/3.0.20 LibVLC/3.0.20"
-                } else {
-                    userAgentOverride?.takeIf { it.isNotBlank() }
-                        ?: headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
-                        ?: "VLC/3.0.20 LibVLC/3.0.20"
-                }
+                val ua = userAgentOverride?.takeIf { it.isNotBlank() }
+                    ?: headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+                    ?: "VLC/3.0.20 LibVLC/3.0.20"
                 mpv.setPropertyString("user-agent", ua)
 
-                val referer = if (isPlayPhp) "" else headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value.orEmpty()
+                val referer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value.orEmpty()
                 mpv.setPropertyString("referrer", referer)
 
                 headers.entries
@@ -495,12 +495,13 @@ fun MpvPlayerSurface(
             }
         },
         update = { container ->
-            val currentTag = if (useTextureView) "tex" else "srf"
+            val currentMpv = mpv ?: return@AndroidView
+            val currentTag = "${if (useTextureView) "tex" else "srf"}_${System.identityHashCode(currentMpv)}"
             if (container.tag == currentTag && container.childCount > 0) return@AndroidView
 
             container.removeAllViews()
             container.tag = currentTag
-            val currentMpv = mpv ?: return@AndroidView
+            surfaceAttached = false
 
             if (useTextureView) {
                 val tv = TextureView(container.context).apply {
@@ -510,6 +511,7 @@ fun MpvPlayerSurface(
                     )
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                            if (!mpvAlive[0]) return
                             activeSurface?.release()
                             val surface = Surface(st)
                             activeSurface = surface
@@ -521,6 +523,7 @@ fun MpvPlayerSurface(
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                            if (!mpvAlive[0]) return
                             runCatching {
                                 currentMpv.setPropertyString("android-surface-size", "${width}x${height}")
                             }
@@ -528,7 +531,9 @@ fun MpvPlayerSurface(
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                             surfaceAttached = false
-                            runCatching { currentMpv.detachSurface() }
+                            if (mpvAlive[0]) {
+                                runCatching { currentMpv.detachSurface() }
+                            }
                             activeSurface?.release()
                             activeSurface = null
                             return true
@@ -546,11 +551,13 @@ fun MpvPlayerSurface(
                     )
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
+                            if (!mpvAlive[0]) return
                             runCatching { currentMpv.attachSurface(holder.surface) }
                             surfaceAttached = true
                         }
 
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            if (!mpvAlive[0]) return
                             runCatching {
                                 currentMpv.setPropertyString("android-surface-size", "${width}x${height}")
                             }
@@ -558,7 +565,9 @@ fun MpvPlayerSurface(
 
                         override fun surfaceDestroyed(holder: SurfaceHolder) {
                             surfaceAttached = false
-                            runCatching { currentMpv.detachSurface() }
+                            if (mpvAlive[0]) {
+                                runCatching { currentMpv.detachSurface() }
+                            }
                         }
                     })
                 }

@@ -7,6 +7,11 @@ import com.example.data.local.EpgProgramEntity
 import com.example.data.local.PortalEntity
 import com.example.data.local.StreamItemEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,6 +26,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 data class XtreamAccountInfo(
@@ -66,6 +72,18 @@ data class VodDetailInfo(
 
 class XtreamApiClient(private val okHttpClient: OkHttpClient) {
 
+    private val preferredLiveExtByPortal = java.util.concurrent.ConcurrentHashMap<Long, String>()
+
+    private val probeClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun encodePathSegment(raw: String): String =
+        URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+
     private fun resolveCredentials(portal: PortalEntity): ParsedXtreamLink {
         val parsed = PortalUrlHelper.tryParseXtreamLink(portal.serverUrl)
         val base = (parsed?.serverUrl ?: PortalUrlHelper.normalizeServerUrl(portal.serverUrl)).trimEnd('/')
@@ -96,7 +114,11 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         }.distinct()
     }
 
-    private suspend fun getBody(url: String, userAgent: String): String = withContext(Dispatchers.IO) {
+    private suspend fun getBody(
+        url: String,
+        userAgent: String,
+        client: OkHttpClient = okHttpClient,
+    ): String = withContext(Dispatchers.IO) {
         val jar = okHttpClient.cookieJar as? StalkerCookieJar
         val verifiedUa = jar?.getVerifiedUserAgent(url)?.takeIf { jar.hasClearanceCookie(url) }
         val uaCandidates = buildList {
@@ -111,7 +133,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     .header("User-Agent", ua)
                     .header("Accept", "application/json, text/plain, */*")
                     .build()
-                val text = okHttpClient.newCall(req).execute().use { resp ->
+                val text = client.newCall(req).execute().use { resp ->
                     val isCfResp = resp.header("Server")?.contains("cloudflare", true) == true ||
                         !resp.header("CF-RAY").isNullOrBlank() ||
                         resp.code in 520..526
@@ -163,12 +185,225 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         return head.startsWith("<!doctype html") || head.startsWith("<html")
     }
 
+    private fun parseXtreamCategories(
+        rawBody: String,
+        portalId: Long,
+        contentType: ContentType,
+        fallbackName: String,
+    ): Pair<LinkedHashMap<String, String>, List<CategoryEntity>> {
+        val map = linkedMapOf<String, String>()
+        val list = mutableListOf<CategoryEntity>()
+        val arr = runCatching { JSONArray(rawBody) }.getOrNull() ?: return map to list
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("category_id").ifBlank { obj.optString("id") }.trim()
+            val name = obj.optString("category_name")
+                .ifBlank { obj.optString("name") }
+                .ifBlank { obj.optString("title") }
+                .trim()
+                .ifBlank { fallbackName }
+            if (id.isNotBlank() && !map.containsKey(id)) {
+                map[id] = name
+                list += CategoryEntity(
+                    portalId = portalId,
+                    remoteId = id,
+                    name = name,
+                    contentType = contentType,
+                )
+            }
+        }
+        return map to list
+    }
+
+    private fun parseXtreamLiveArray(
+        arr: JSONArray,
+        portalId: Long,
+        creds: ParsedXtreamLink,
+        liveExt: String,
+        catNames: MutableMap<String, String>,
+        favoriteIds: Set<String>,
+        addedIds: MutableSet<String>,
+        outStreams: MutableList<StreamItemEntity>,
+        extraCats: MutableList<CategoryEntity>,
+    ) {
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val streamId = obj.optString("stream_id").trim()
+            if (streamId.isBlank() || !addedIds.add(streamId)) continue
+            val catId = obj.optString("category_id", "0").trim().ifBlank { "0" }
+            val resolvedCatName = catNames[catId] ?: run {
+                val fromStream = obj.optString("category_name", "").takeUnless { it.isBlank() || it.equals("null", true) }
+                val newName = fromStream ?: if (catId == "0") "General" else "Live #$catId"
+                catNames[catId] = newName
+                extraCats += CategoryEntity(
+                    portalId = portalId,
+                    remoteId = catId,
+                    name = newName,
+                    contentType = ContentType.LIVE,
+                )
+                newName
+            }
+            val title = obj.optString("name", "Channel")
+            val catchup = obj.optInt("tv_archive", 0) == 1
+            val catchupDays = obj.optInt("tv_archive_duration", 0)
+            outStreams += StreamItemEntity(
+                portalId = portalId,
+                remoteId = streamId,
+                contentType = ContentType.LIVE,
+                title = title,
+                categoryId = catId,
+                categoryName = resolvedCatName,
+                logoUrl = obj.optString("stream_icon", "").takeUnless { it == "null" }.orEmpty(),
+                streamUrl = "${creds.serverUrl}/live/${encodePathSegment(creds.username)}/${encodePathSegment(creds.password)}/$streamId.$liveExt",
+                epgChannelId = obj.optString("epg_channel_id", "").takeUnless { it == "null" }.orEmpty().ifBlank { streamId },
+                channelNumber = obj.optInt("num", addedIds.size),
+                hasCatchup = catchup,
+                catchupDays = catchupDays,
+                isFavorite = streamId in favoriteIds,
+            )
+        }
+    }
+
+    private fun parseXtreamVodArray(
+        arr: JSONArray,
+        portalId: Long,
+        creds: ParsedXtreamLink,
+        catNames: MutableMap<String, String>,
+        favoriteIds: Set<String>,
+        addedIds: MutableSet<String>,
+        outStreams: MutableList<StreamItemEntity>,
+        extraCats: MutableList<CategoryEntity>,
+    ) {
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val streamId = obj.optString("stream_id").trim()
+            if (streamId.isBlank() || !addedIds.add(streamId)) continue
+            val catId = obj.optString("category_id", "0").trim().ifBlank { "0" }
+            val resolvedCatName = catNames[catId] ?: run {
+                val fromStream = obj.optString("category_name", "").takeUnless { it.isBlank() || it.equals("null", true) }
+                val newName = fromStream ?: if (catId == "0") "Movies" else "Movies #$catId"
+                catNames[catId] = newName
+                extraCats += CategoryEntity(
+                    portalId = portalId,
+                    remoteId = catId,
+                    name = newName,
+                    contentType = ContentType.MOVIE,
+                )
+                newName
+            }
+            val ext = obj.optString("container_extension", "mp4").takeUnless { it.isBlank() || it == "null" } ?: "mp4"
+            val rating = parseRating(obj.optString("rating", ""), obj.optDouble("rating_5based", 0.0))
+            outStreams += StreamItemEntity(
+                portalId = portalId,
+                remoteId = streamId,
+                contentType = ContentType.MOVIE,
+                title = obj.optString("name", "Movie"),
+                categoryId = catId,
+                categoryName = resolvedCatName,
+                logoUrl = obj.optString("stream_icon", "").takeUnless { it == "null" }.orEmpty(),
+                streamUrl = "${creds.serverUrl}/movie/${encodePathSegment(creds.username)}/${encodePathSegment(creds.password)}/$streamId.$ext",
+                containerExtension = ext,
+                rating = rating,
+                addedAt = obj.optString("added", "0").toLongOrNull() ?: 0L,
+                isFavorite = streamId in favoriteIds,
+            )
+        }
+    }
+
+    private fun parseXtreamSeriesArray(
+        arr: JSONArray,
+        portalId: Long,
+        catNames: MutableMap<String, String>,
+        favoriteIds: Set<String>,
+        addedIds: MutableSet<String>,
+        outStreams: MutableList<StreamItemEntity>,
+        extraCats: MutableList<CategoryEntity>,
+    ) {
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val seriesId = obj.optString("series_id").trim()
+            if (seriesId.isBlank() || !addedIds.add(seriesId)) continue
+            val catId = obj.optString("category_id", "0").trim().ifBlank { "0" }
+            val resolvedCatName = catNames[catId] ?: run {
+                val fromStream = obj.optString("category_name", "").takeUnless { it.isBlank() || it.equals("null", true) }
+                val newName = fromStream ?: if (catId == "0") "Series" else "Series #$catId"
+                catNames[catId] = newName
+                extraCats += CategoryEntity(
+                    portalId = portalId,
+                    remoteId = catId,
+                    name = newName,
+                    contentType = ContentType.SERIES,
+                )
+                newName
+            }
+            val rating = parseRating(obj.optString("rating", ""), obj.optDouble("rating_5based", 0.0))
+            val year = obj.optString("releaseDate", "").takeUnless { it == "null" }.orEmpty().take(4)
+            outStreams += StreamItemEntity(
+                portalId = portalId,
+                remoteId = seriesId,
+                contentType = ContentType.SERIES,
+                title = obj.optString("name", "Series"),
+                categoryId = catId,
+                categoryName = resolvedCatName,
+                logoUrl = obj.optString("cover", "").takeUnless { it == "null" }.orEmpty(),
+                plot = obj.optString("plot", "").takeUnless { it == "null" }.orEmpty(),
+                genre = obj.optString("genre", "").takeUnless { it == "null" }.orEmpty(),
+                cast = obj.optString("cast", "").takeUnless { it == "null" }.orEmpty(),
+                director = obj.optString("director", "").takeUnless { it == "null" }.orEmpty(),
+                year = year,
+                rating = rating,
+                addedAt = obj.optString("last_modified", "0").toLongOrNull() ?: 0L,
+                isFavorite = seriesId in favoriteIds,
+            )
+        }
+    }
+
+    suspend fun fetchCategoryStreams(
+        portal: PortalEntity,
+        contentType: ContentType,
+        categoryId: String,
+        categoryName: String,
+        userAgent: String,
+        favoriteIds: Set<String> = emptySet(),
+    ): List<StreamItemEntity> {
+        val creds = resolveCredentials(portal)
+        val encCat = URLEncoder.encode(categoryId, "UTF-8")
+        val catNames = mutableMapOf(categoryId to categoryName.ifBlank { contentType.name })
+        val addedIds = mutableSetOf<String>()
+        val outStreams = mutableListOf<StreamItemEntity>()
+        val extraCats = mutableListOf<CategoryEntity>()
+        val action = when (contentType) {
+            ContentType.LIVE -> "get_live_streams"
+            ContentType.MOVIE -> "get_vod_streams"
+            ContentType.SERIES -> "get_series"
+        }
+        val body = getBody(apiUrl(creds, action, "&category_id=$encCat"), userAgent)
+        val arr = JSONArray(body)
+        val liveExt = preferredLiveExtByPortal[portal.id] ?: "ts"
+        when (contentType) {
+            ContentType.LIVE -> parseXtreamLiveArray(arr, portal.id, creds, liveExt, catNames, favoriteIds, addedIds, outStreams, extraCats)
+            ContentType.MOVIE -> parseXtreamVodArray(arr, portal.id, creds, catNames, favoriteIds, addedIds, outStreams, extraCats)
+            ContentType.SERIES -> parseXtreamSeriesArray(arr, portal.id, catNames, favoriteIds, addedIds, outStreams, extraCats)
+        }
+        return outStreams
+    }
+
     suspend fun syncCatalog(
         portal: PortalEntity,
         userAgent: String,
         favoriteLiveIds: Set<String> = emptySet(),
         favoriteMovieIds: Set<String> = emptySet(),
         favoriteSeriesIds: Set<String> = emptySet(),
+        onAccountAndCategoriesReady: suspend (
+            accountInfo: XtreamAccountInfo,
+            resolvedServerUrl: String,
+            categories: List<CategoryEntity>,
+        ) -> Unit = { _, _, _ -> },
+        onStreamsSectionReady: suspend (
+            type: ContentType,
+            streams: List<StreamItemEntity>,
+            extraCategories: List<CategoryEntity>,
+        ) -> Unit = { _, _, _ -> },
     ): XtreamSyncResult {
         val initialCreds = resolveCredentials(portal)
         val serverCandidates = buildList {
@@ -183,7 +418,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         for (candidateBase in serverCandidates) {
             val testCreds = initialCreds.copy(serverUrl = candidateBase)
             try {
-                val rawBody = getBody(apiUrl(testCreds), userAgent)
+                val rawBody = getBody(apiUrl(testCreds), userAgent, client = probeClient)
                 val parsedJson = JSONObject(rawBody)
                 activeCreds = testCreds
                 authJson = parsedJson
@@ -196,7 +431,6 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 lastError = e
             } catch (e: Throwable) {
                 lastError = e
-                // If player_api.php failed with 404 or non-JSON, try get.php M3U fallback
                 val fallback = trySyncViaGetPhp(
                     creds = testCreds,
                     portalId = portal.id,
@@ -205,7 +439,13 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     favoriteMovieIds = favoriteMovieIds,
                     favoriteSeriesIds = favoriteSeriesIds,
                 )
-                if (fallback != null) return fallback
+                if (fallback != null) {
+                    onAccountAndCategoriesReady(fallback.accountInfo, fallback.resolvedServerUrl, fallback.categories)
+                    onStreamsSectionReady(ContentType.LIVE, fallback.streams.filter { it.contentType == ContentType.LIVE }, emptyList())
+                    onStreamsSectionReady(ContentType.MOVIE, fallback.streams.filter { it.contentType == ContentType.MOVIE }, emptyList())
+                    onStreamsSectionReady(ContentType.SERIES, fallback.streams.filter { it.contentType == ContentType.SERIES }, emptyList())
+                    return fallback
+                }
                 break
             }
         }
@@ -243,7 +483,6 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             else -> ""
         }
 
-        // Detect preferred live format from allowed_output_formats
         val formatsArr = userInfo.optJSONArray("allowed_output_formats")
         val allowedFormats = buildList {
             if (formatsArr != null) {
@@ -255,8 +494,9 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         val liveExt = when {
             "m3u8" in allowedFormats -> "m3u8"
             "ts" in allowedFormats -> "ts"
-            else -> "m3u8"
+            else -> "ts"
         }
+        preferredLiveExtByPortal[portal.id] = liveExt
 
         val accountInfo = XtreamAccountInfo(
             status = status,
@@ -266,186 +506,124 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             preferredLiveExt = liveExt,
         )
 
-        val categories = mutableListOf<CategoryEntity>()
-        val streams = mutableListOf<StreamItemEntity>()
-
-        // Live Categories & Streams
-        val liveCatNames = mutableMapOf<String, String>()
-        runCatching {
-            val arr = JSONArray(getBody(apiUrl(creds, "get_live_categories"), userAgent))
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("category_id")
-                val name = obj.optString("category_name", "General")
-                if (id.isNotBlank()) {
-                    liveCatNames[id] = name
-                    categories += CategoryEntity(
-                        portalId = portal.id,
-                        remoteId = id,
-                        name = name,
-                        contentType = ContentType.LIVE,
-                    )
-                }
-            }
-        }
-        val liveAdded = mutableSetOf<String>()
-        fun appendXtreamLiveArray(arr: JSONArray) {
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val streamId = obj.optString("stream_id")
-                if (streamId.isBlank() || !liveAdded.add(streamId)) continue
-                val catId = obj.optString("category_id", "0")
-                val title = obj.optString("name", "Channel")
-                val catchup = obj.optInt("tv_archive", 0) == 1
-                val catchupDays = obj.optInt("tv_archive_duration", 0)
-                streams += StreamItemEntity(
-                    portalId = portal.id,
-                    remoteId = streamId,
-                    contentType = ContentType.LIVE,
-                    title = title,
-                    categoryId = catId,
-                    categoryName = liveCatNames[catId] ?: "Live",
-                    logoUrl = obj.optString("stream_icon", "").takeUnless { it == "null" }.orEmpty(),
-                    streamUrl = "${creds.serverUrl}/live/${creds.username}/${creds.password}/$streamId.$liveExt",
-                    epgChannelId = obj.optString("epg_channel_id", "").takeUnless { it == "null" }.orEmpty().ifBlank { streamId },
-                    channelNumber = obj.optInt("num", liveAdded.size),
-                    hasCatchup = catchup,
-                    catchupDays = catchupDays,
-                    isFavorite = streamId in favoriteLiveIds,
-                )
-            }
-        }
-        runCatching {
-            appendXtreamLiveArray(JSONArray(getBody(apiUrl(creds, "get_live_streams"), userAgent)))
-        }
-        if (liveAdded.isEmpty() && liveCatNames.isNotEmpty()) {
-            for (catId in liveCatNames.keys) {
+        // PHASE 1: Fetch ALL 3 category lists IN PARALLEL and publish IMMEDIATELY (~0.5–1.5s)
+        val (liveCatPair, vodCatPair, seriesCatPair) = coroutineScope {
+            val liveCatDef = async {
                 runCatching {
-                    val body = getBody(apiUrl(creds, "get_live_streams", "&category_id=${URLEncoder.encode(catId, "UTF-8")}"), userAgent)
-                    appendXtreamLiveArray(JSONArray(body))
-                }
+                    getBody(apiUrl(creds, "get_live_categories"), userAgent, client = probeClient)
+                }.map { parseXtreamCategories(it, portal.id, ContentType.LIVE, "General") }
+                    .getOrDefault(linkedMapOf<String, String>() to emptyList())
             }
+            val vodCatDef = async {
+                runCatching {
+                    getBody(apiUrl(creds, "get_vod_categories"), userAgent, client = probeClient)
+                }.map { parseXtreamCategories(it, portal.id, ContentType.MOVIE, "Movies") }
+                    .getOrDefault(linkedMapOf<String, String>() to emptyList())
+            }
+            val seriesCatDef = async {
+                runCatching {
+                    getBody(apiUrl(creds, "get_series_categories"), userAgent, client = probeClient)
+                }.map { parseXtreamCategories(it, portal.id, ContentType.SERIES, "Series") }
+                    .getOrDefault(linkedMapOf<String, String>() to emptyList())
+            }
+            Triple(liveCatDef.await(), vodCatDef.await(), seriesCatDef.await())
         }
 
-        // VOD Categories & Streams
-        val vodCatNames = mutableMapOf<String, String>()
-        runCatching {
-            val arr = JSONArray(getBody(apiUrl(creds, "get_vod_categories"), userAgent))
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("category_id")
-                val name = obj.optString("category_name", "Movies")
-                if (id.isNotBlank()) {
-                    vodCatNames[id] = name
-                    categories += CategoryEntity(
-                        portalId = portal.id,
-                        remoteId = id,
-                        name = name,
-                        contentType = ContentType.MOVIE,
-                    )
+        val liveCatNames = liveCatPair.first.toMutableMap()
+        val vodCatNames = vodCatPair.first.toMutableMap()
+        val seriesCatNames = seriesCatPair.first.toMutableMap()
+        val allCategories = (liveCatPair.second + vodCatPair.second + seriesCatPair.second).toMutableList()
+
+        onAccountAndCategoriesReady(accountInfo, creds.serverUrl, allCategories.toList())
+
+        // PHASE 2: Fetch Live, Movies, and Series streams IN PARALLEL and commit each section as it finishes
+        suspend fun fetchPerCategoryFallback(
+            catIds: List<String>,
+            action: String,
+        ): List<JSONArray> = coroutineScope {
+            val semaphore = Semaphore(4)
+            catIds.map { catId ->
+                async {
+                    semaphore.withPermit {
+                        runCatching {
+                            val enc = URLEncoder.encode(catId, "UTF-8")
+                            JSONArray(getBody(apiUrl(creds, action, "&category_id=$enc"), userAgent))
+                        }.getOrNull()
+                    }
                 }
-            }
-        }
-        val vodAdded = mutableSetOf<String>()
-        fun appendXtreamVodArray(arr: JSONArray) {
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val streamId = obj.optString("stream_id")
-                if (streamId.isBlank() || !vodAdded.add(streamId)) continue
-                val catId = obj.optString("category_id", "0")
-                val ext = obj.optString("container_extension", "mp4").takeUnless { it.isBlank() || it == "null" } ?: "mp4"
-                val rating = parseRating(obj.optString("rating", ""), obj.optDouble("rating_5based", 0.0))
-                streams += StreamItemEntity(
-                    portalId = portal.id,
-                    remoteId = streamId,
-                    contentType = ContentType.MOVIE,
-                    title = obj.optString("name", "Movie"),
-                    categoryId = catId,
-                    categoryName = vodCatNames[catId] ?: "Movies",
-                    logoUrl = obj.optString("stream_icon", "").takeUnless { it == "null" }.orEmpty(),
-                    streamUrl = "${creds.serverUrl}/movie/${creds.username}/${creds.password}/$streamId.$ext",
-                    containerExtension = ext,
-                    rating = rating,
-                    addedAt = obj.optString("added", "0").toLongOrNull() ?: 0L,
-                    isFavorite = streamId in favoriteMovieIds,
-                )
-            }
-        }
-        runCatching {
-            appendXtreamVodArray(JSONArray(getBody(apiUrl(creds, "get_vod_streams"), userAgent)))
-        }
-        if (vodAdded.isEmpty() && vodCatNames.isNotEmpty()) {
-            for (catId in vodCatNames.keys) {
-                runCatching {
-                    val body = getBody(apiUrl(creds, "get_vod_streams", "&category_id=${URLEncoder.encode(catId, "UTF-8")}"), userAgent)
-                    appendXtreamVodArray(JSONArray(body))
-                }
-            }
+            }.awaitAll().filterNotNull()
         }
 
-        // Series Categories & Streams
-        val seriesCatNames = mutableMapOf<String, String>()
-        runCatching {
-            val arr = JSONArray(getBody(apiUrl(creds, "get_series_categories"), userAgent))
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("category_id")
-                val name = obj.optString("category_name", "Series")
-                if (id.isNotBlank()) {
-                    seriesCatNames[id] = name
-                    categories += CategoryEntity(
-                        portalId = portal.id,
-                        remoteId = id,
-                        name = name,
-                        contentType = ContentType.SERIES,
+        val (liveRes, vodRes, seriesRes) = coroutineScope {
+            val liveJob = async {
+                val sectionStreams = mutableListOf<StreamItemEntity>()
+                val extraCats = mutableListOf<CategoryEntity>()
+                val added = mutableSetOf<String>()
+                runCatching {
+                    parseXtreamLiveArray(
+                        JSONArray(getBody(apiUrl(creds, "get_live_streams"), userAgent)),
+                        portal.id, creds, liveExt, liveCatNames, favoriteLiveIds, added, sectionStreams, extraCats,
                     )
                 }
-            }
-        }
-        val seriesAdded = mutableSetOf<String>()
-        fun appendXtreamSeriesArray(arr: JSONArray) {
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val seriesId = obj.optString("series_id")
-                if (seriesId.isBlank() || !seriesAdded.add(seriesId)) continue
-                val catId = obj.optString("category_id", "0")
-                val rating = parseRating(obj.optString("rating", ""), obj.optDouble("rating_5based", 0.0))
-                val year = obj.optString("releaseDate", "").takeUnless { it == "null" }.orEmpty().take(4)
-                streams += StreamItemEntity(
-                    portalId = portal.id,
-                    remoteId = seriesId,
-                    contentType = ContentType.SERIES,
-                    title = obj.optString("name", "Series"),
-                    categoryId = catId,
-                    categoryName = seriesCatNames[catId] ?: "Series",
-                    logoUrl = obj.optString("cover", "").takeUnless { it == "null" }.orEmpty(),
-                    plot = obj.optString("plot", "").takeUnless { it == "null" }.orEmpty(),
-                    genre = obj.optString("genre", "").takeUnless { it == "null" }.orEmpty(),
-                    cast = obj.optString("cast", "").takeUnless { it == "null" }.orEmpty(),
-                    director = obj.optString("director", "").takeUnless { it == "null" }.orEmpty(),
-                    year = year,
-                    rating = rating,
-                    addedAt = obj.optString("last_modified", "0").toLongOrNull() ?: 0L,
-                    isFavorite = seriesId in favoriteSeriesIds,
-                )
-            }
-        }
-        runCatching {
-            appendXtreamSeriesArray(JSONArray(getBody(apiUrl(creds, "get_series"), userAgent)))
-        }
-        if (seriesAdded.isEmpty() && seriesCatNames.isNotEmpty()) {
-            for (catId in seriesCatNames.keys) {
-                runCatching {
-                    val body = getBody(apiUrl(creds, "get_series", "&category_id=${URLEncoder.encode(catId, "UTF-8")}"), userAgent)
-                    appendXtreamSeriesArray(JSONArray(body))
+                if (added.isEmpty() && liveCatNames.isNotEmpty()) {
+                    fetchPerCategoryFallback(liveCatNames.keys.toList(), "get_live_streams").forEach { arr ->
+                        parseXtreamLiveArray(arr, portal.id, creds, liveExt, liveCatNames, favoriteLiveIds, added, sectionStreams, extraCats)
+                    }
                 }
+                onStreamsSectionReady(ContentType.LIVE, sectionStreams, extraCats)
+                sectionStreams to extraCats
             }
+
+            val vodJob = async {
+                val sectionStreams = mutableListOf<StreamItemEntity>()
+                val extraCats = mutableListOf<CategoryEntity>()
+                val added = mutableSetOf<String>()
+                runCatching {
+                    parseXtreamVodArray(
+                        JSONArray(getBody(apiUrl(creds, "get_vod_streams"), userAgent)),
+                        portal.id, creds, vodCatNames, favoriteMovieIds, added, sectionStreams, extraCats,
+                    )
+                }
+                if (added.isEmpty() && vodCatNames.isNotEmpty()) {
+                    fetchPerCategoryFallback(vodCatNames.keys.toList(), "get_vod_streams").forEach { arr ->
+                        parseXtreamVodArray(arr, portal.id, creds, vodCatNames, favoriteMovieIds, added, sectionStreams, extraCats)
+                    }
+                }
+                onStreamsSectionReady(ContentType.MOVIE, sectionStreams, extraCats)
+                sectionStreams to extraCats
+            }
+
+            val seriesJob = async {
+                val sectionStreams = mutableListOf<StreamItemEntity>()
+                val extraCats = mutableListOf<CategoryEntity>()
+                val added = mutableSetOf<String>()
+                runCatching {
+                    parseXtreamSeriesArray(
+                        JSONArray(getBody(apiUrl(creds, "get_series"), userAgent)),
+                        portal.id, seriesCatNames, favoriteSeriesIds, added, sectionStreams, extraCats,
+                    )
+                }
+                if (added.isEmpty() && seriesCatNames.isNotEmpty()) {
+                    fetchPerCategoryFallback(seriesCatNames.keys.toList(), "get_series").forEach { arr ->
+                        parseXtreamSeriesArray(arr, portal.id, seriesCatNames, favoriteSeriesIds, added, sectionStreams, extraCats)
+                    }
+                }
+                onStreamsSectionReady(ContentType.SERIES, sectionStreams, extraCats)
+                sectionStreams to extraCats
+            }
+
+            Triple(liveJob.await(), vodJob.await(), seriesJob.await())
         }
+
+        allCategories += liveRes.second
+        allCategories += vodRes.second
+        allCategories += seriesRes.second
+        val allStreams = liveRes.first + vodRes.first + seriesRes.first
 
         return XtreamSyncResult(
             accountInfo = accountInfo,
-            categories = categories,
-            streams = streams,
+            categories = allCategories,
+            streams = allStreams,
             resolvedServerUrl = creds.serverUrl,
         )
     }
@@ -543,7 +721,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                         duration = epInfo?.optString("duration", "").orEmpty(),
                         plot = epInfo?.optString("plot", "").orEmpty(),
                         imageUrl = epInfo?.optString("movie_image", "").orEmpty(),
-                        streamUrl = "${creds.serverUrl}/series/${creds.username}/${creds.password}/$epId.$ext",
+                        streamUrl = "${creds.serverUrl}/series/${encodePathSegment(creds.username)}/${encodePathSegment(creds.password)}/$epId.$ext",
                         containerExtension = ext,
                     )
                 }
@@ -608,7 +786,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         }
         val startStr = fmt.format(Date(startTimeMs))
         val dur = durationMinutes.coerceAtLeast(1)
-        return "${creds.serverUrl}/timeshift/${creds.username}/${creds.password}/$dur/$startStr/$streamId.m3u8"
+        return "${creds.serverUrl}/timeshift/${encodePathSegment(creds.username)}/${encodePathSegment(creds.password)}/$dur/$startStr/$streamId.m3u8"
     }
 
     private fun parseRating(rawStr: String, fiveBased: Double): Float {

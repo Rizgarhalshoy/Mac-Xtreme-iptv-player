@@ -181,6 +181,14 @@ class MainViewModel(
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
+    private val _syncStatusText = MutableStateFlow("")
+    val syncStatusText: StateFlow<String> = _syncStatusText.asStateFlow()
+
+    private val _isLoadingCategory = MutableStateFlow(false)
+    val isLoadingCategory: StateFlow<Boolean> = _isLoadingCategory.asStateFlow()
+
+    private val inFlightCategoryLoads = mutableSetOf<String>()
+
     private val _syncError = MutableStateFlow<SyncErrorInfo?>(null)
     val syncError: StateFlow<SyncErrorInfo?> = _syncError.asStateFlow()
 
@@ -306,6 +314,8 @@ class MainViewModel(
             _liveCategoryId.value = catId
             _liveSearch.value = ""
             _liveShowingCategories.value = false
+            val catName = liveCategories.value.firstOrNull { it.remoteId == catId }?.name.orEmpty()
+            triggerCategoryLoadIfNeeded(ContentType.LIVE, catId, catName)
         }
     }
 
@@ -328,18 +338,56 @@ class MainViewModel(
         _liveSearch.value = ""
         _liveShowingCategories.value = false
         _pendingUnlockCategoryId.value = null
+        val catName = liveCategories.value.firstOrNull { it.remoteId == catId }?.name.orEmpty()
+        triggerCategoryLoadIfNeeded(ContentType.LIVE, catId, catName)
     }
 
     fun setLiveSearch(q: String) { _liveSearch.value = q }
     fun toggleLiveGridMode() { _liveGridMode.value = !_liveGridMode.value }
 
-    fun setMovieCategory(catId: String) { _movieCategoryId.value = catId }
+    fun setMovieCategory(catId: String) {
+        _movieCategoryId.value = catId
+        val catName = movieCategories.value.firstOrNull { it.remoteId == catId }?.name.orEmpty()
+        triggerCategoryLoadIfNeeded(ContentType.MOVIE, catId, catName)
+    }
     fun setMovieSearch(q: String) { _movieSearch.value = q }
     fun setMovieSort(sort: VodSortMode) { _movieSort.value = sort }
 
-    fun setSeriesCategory(catId: String) { _seriesCategoryId.value = catId }
+    fun setSeriesCategory(catId: String) {
+        _seriesCategoryId.value = catId
+        val catName = seriesCategories.value.firstOrNull { it.remoteId == catId }?.name.orEmpty()
+        triggerCategoryLoadIfNeeded(ContentType.SERIES, catId, catName)
+    }
     fun setSeriesSearch(q: String) { _seriesSearch.value = q }
     fun setSeriesSort(sort: VodSortMode) { _seriesSort.value = sort }
+
+    private fun triggerCategoryLoadIfNeeded(type: ContentType, catId: String, catName: String) {
+        if (catId == "ALL" || catId == "FAV" || catId.isBlank()) return
+        val portal = activePortal.value ?: return
+        if (portal.type != PortalType.XTREAM && portal.type != PortalType.STALKER) return
+        val hasItems = when (type) {
+            ContentType.LIVE -> liveStreams.value.any { it.categoryId == catId }
+            ContentType.MOVIE -> movieStreams.value.any { it.categoryId == catId }
+            ContentType.SERIES -> seriesStreams.value.any { it.categoryId == catId }
+        }
+        if (hasItems) return
+        val key = "${portal.id}_${type.name}_$catId"
+        if (!inFlightCategoryLoads.add(key)) return
+        viewModelScope.launch {
+            _isLoadingCategory.value = true
+            runCatching {
+                repository.loadCategoryOnDemand(
+                    portal = portal,
+                    contentType = type,
+                    categoryId = catId,
+                    categoryName = catName,
+                    userAgent = preferences.value.userAgent,
+                )
+            }
+            inFlightCategoryLoads.remove(key)
+            _isLoadingCategory.value = inFlightCategoryLoads.isNotEmpty()
+        }
+    }
 
     fun setEpgDayOffset(offset: Int) { _epgDayOffset.value = offset }
     fun setEpgSearch(q: String) { _epgSearch.value = q }
@@ -569,12 +617,51 @@ class MainViewModel(
         saveAndSyncPortal(portal.copy(serverUrl = alternateUrl))
     }
 
+    private fun formatSyncProgress(
+        language: AppLanguage,
+        stage: String,
+        categoriesCount: Int,
+        liveCount: Int,
+        movieCount: Int,
+        seriesCount: Int,
+    ): String {
+        val isKurdish = language == AppLanguage.KURDISH
+        return when (stage) {
+            "CATEGORIES" -> if (isKurdish) {
+                "$categoriesCount بەش وەرگیرا • بارکردنی کەناڵ و فیلم..."
+            } else {
+                "$categoriesCount categories loaded • Loading channels & VOD..."
+            }
+            "LIVE" -> if (isKurdish) {
+                "$categoriesCount بەش • $liveCount کەناڵ ئامادەیە..."
+            } else {
+                "$categoriesCount categories • $liveCount live ready..."
+            }
+            "MOVIE" -> if (isKurdish) {
+                "$categoriesCount بەش • $liveCount کەناڵ • $movieCount فیلم..."
+            } else {
+                "$categoriesCount categories • $liveCount live • $movieCount movies..."
+            }
+            "SERIES" -> if (isKurdish) {
+                "$categoriesCount بەش • $liveCount کەناڵ • $movieCount فیلم • $seriesCount زنجیرە"
+            } else {
+                "$categoriesCount categories • $liveCount live • $movieCount movies • $seriesCount series"
+            }
+            else -> if (isKurdish) {
+                "بارکردنی بەشەکان لە سێرڤەر..."
+            } else {
+                "Loading categories from server..."
+            }
+        }
+    }
+
     fun saveAndSyncPortal(portal: PortalEntity) {
         _portalDialog.value = PortalDialogState(visible = false)
         _syncError.value = null
         _isSyncing.value = true
         val language = preferences.value.language
         val strings = stringsFor(language)
+        _syncStatusText.value = formatSyncProgress(language, "INIT", 0, 0, 0, 0)
         val normalizedUrl = if (portal.type != PortalType.M3U_FILE) {
             PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
         } else {
@@ -586,12 +673,32 @@ class MainViewModel(
         )
         viewModelScope.launch {
             runCatching {
-                val summary = repository.savePortalAndSync(normalizedPortal, preferences.value.userAgent)
-                prefsRepo.setActivePortalId(summary.portal.id)
-                resetFilters()
-                summary
+                repository.savePortalAndSync(
+                    portal = normalizedPortal,
+                    userAgent = preferences.value.userAgent,
+                    onPortalSaved = { savedId ->
+                        viewModelScope.launch {
+                            prefsRepo.setActivePortalId(savedId)
+                            resetFilters()
+                        }
+                    },
+                    onProgress = { stage, catCount, liveCount, movieCount, seriesCount ->
+                        _syncStatusText.value = formatSyncProgress(
+                            language, stage, catCount, liveCount, movieCount, seriesCount
+                        )
+                    },
+                )
             }.onSuccess { summary ->
                 _messages.tryEmit(strings.syncSuccess(summary.liveCount, summary.movieCount, summary.seriesCount))
+                val epgUrl = summary.epgUrlToLoad
+                if (!epgUrl.isNullOrBlank()) {
+                    // Refresh XMLTV EPG in the background without blocking UI or sync spinner
+                    launch {
+                        runCatching {
+                            repository.refreshXmltvEpg(summary.portal.id, epgUrl, preferences.value.userAgent)
+                        }
+                    }
+                }
             }.onFailure { err ->
                 val friendly = formatNetworkError(err, normalizedUrl, language)
                 _syncError.value = SyncErrorInfo(
@@ -606,6 +713,7 @@ class MainViewModel(
                 _messages.tryEmit(strings.syncFailed(friendly))
             }
             _isSyncing.value = false
+            _syncStatusText.value = ""
         }
     }
 
@@ -627,6 +735,7 @@ class MainViewModel(
         _isSyncing.value = true
         val language = preferences.value.language
         val strings = stringsFor(language)
+        _syncStatusText.value = formatSyncProgress(language, "INIT", 0, 0, 0, 0)
         val normalizedUrl = if (portal.type != PortalType.M3U_FILE) {
             PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
         } else {
@@ -634,9 +743,25 @@ class MainViewModel(
         }
         viewModelScope.launch {
             runCatching {
-                repository.syncPortal(portal, preferences.value.userAgent)
+                repository.syncPortal(
+                    portal = portal,
+                    userAgent = preferences.value.userAgent,
+                    onProgress = { stage, catCount, liveCount, movieCount, seriesCount ->
+                        _syncStatusText.value = formatSyncProgress(
+                            language, stage, catCount, liveCount, movieCount, seriesCount
+                        )
+                    },
+                )
             }.onSuccess { summary ->
                 _messages.tryEmit(strings.syncSuccess(summary.liveCount, summary.movieCount, summary.seriesCount))
+                val epgUrl = summary.epgUrlToLoad
+                if (!epgUrl.isNullOrBlank()) {
+                    launch {
+                        runCatching {
+                            repository.refreshXmltvEpg(summary.portal.id, epgUrl, preferences.value.userAgent)
+                        }
+                    }
+                }
             }.onFailure { err ->
                 val friendly = formatNetworkError(err, normalizedUrl, language)
                 _syncError.value = SyncErrorInfo(
@@ -653,6 +778,7 @@ class MainViewModel(
                 _messages.tryEmit(strings.syncFailed(friendly))
             }
             _isSyncing.value = false
+            _syncStatusText.value = ""
         }
     }
 

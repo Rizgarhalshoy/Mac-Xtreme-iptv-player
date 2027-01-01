@@ -17,10 +17,15 @@ class AppContainer(application: Application) {
     }
 
     val okHttpClient: OkHttpClient by lazy {
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 8
+        }
         OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .dns(SmartDns())
             .cookieJar(stalkerCookieJar)
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)

@@ -137,6 +137,7 @@ fun HomeScreen(
     favorites: List<StreamItemEntity>,
     watchHistory: List<WatchHistoryEntity>,
     isSyncing: Boolean,
+    syncStatusText: String = "",
     isDarkTheme: Boolean = true,
     onToggleTheme: () -> Unit = {},
     onToggleLanguage: () -> Unit,
@@ -272,6 +273,48 @@ fun HomeScreen(
                 onOpenMovies = { onNavigateTab(MainTab.MOVIES) },
                 onOpenSeries = { onNavigateTab(MainTab.SERIES) },
             )
+        }
+
+        if (isSyncing && syncStatusText.isNotBlank()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF0E1B30),
+                    border = BorderStroke(1.dp, Color(0xFF3B82F6).copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = Color(0xFF38BDF8),
+                            )
+                            Text(
+                                text = syncStatusText,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color(0xFFE0F2FE),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        LinearProgressIndicator(
+                            color = Color(0xFF38BDF8),
+                            trackColor = Color(0xFF1E3A5F),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                        )
+                    }
+                }
+            }
         }
 
         // Smarters Pro 4 Quick Action Buttons (EPG Guide, Add MAC/XT, Bulk Codes, Direct URL)

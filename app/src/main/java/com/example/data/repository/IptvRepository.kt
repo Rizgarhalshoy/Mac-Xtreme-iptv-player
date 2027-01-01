@@ -19,10 +19,12 @@ import com.example.data.remote.XtreamApiClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.ByteArrayInputStream
+import java.io.BufferedInputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.URLEncoder
@@ -34,6 +36,8 @@ data class SyncSummary(
     val liveCount: Int,
     val movieCount: Int,
     val seriesCount: Int,
+    val categoriesCount: Int = 0,
+    val epgUrlToLoad: String? = null,
 )
 
 class IptvRepository(
@@ -103,160 +107,301 @@ class IptvRepository(
             added
         }
 
-    suspend fun savePortalAndSync(portal: PortalEntity, userAgent: String): SyncSummary =
-        withContext(Dispatchers.IO) {
-            val normalizedPortal = portal.copy(
-                serverUrl = if (portal.type != PortalType.M3U_FILE) {
-                    PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
-                } else portal.serverUrl,
-                macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
-            )
-            val savedId = if (normalizedPortal.id == 0L) {
-                dao.insertPortal(normalizedPortal)
-            } else {
-                dao.updatePortal(normalizedPortal)
-                normalizedPortal.id
+    suspend fun savePortalAndSync(
+        portal: PortalEntity,
+        userAgent: String,
+        onPortalSaved: (Long) -> Unit = {},
+        onProgress: (stage: String, categoriesCount: Int, liveCount: Int, movieCount: Int, seriesCount: Int) -> Unit = { _, _, _, _, _ -> },
+    ): SyncSummary = withContext(Dispatchers.IO) {
+        val normalizedPortal = portal.copy(
+            serverUrl = if (portal.type != PortalType.M3U_FILE) {
+                PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+            } else portal.serverUrl,
+            macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
+        )
+        val savedId = if (normalizedPortal.id == 0L) {
+            dao.insertPortal(normalizedPortal)
+        } else {
+            dao.updatePortal(normalizedPortal)
+            normalizedPortal.id
+        }
+        val current = normalizedPortal.copy(id = savedId)
+        onPortalSaved(savedId)
+        syncPortal(current, userAgent, onProgress = onProgress)
+    }
+
+    suspend fun syncPortal(
+        portal: PortalEntity,
+        userAgent: String,
+        onProgress: (stage: String, categoriesCount: Int, liveCount: Int, movieCount: Int, seriesCount: Int) -> Unit = { _, _, _, _, _ -> },
+    ): SyncSummary = withContext(Dispatchers.IO) {
+        val favLive = dao.getFavoriteRemoteIds(portal.id, ContentType.LIVE).toSet()
+        val favMovies = dao.getFavoriteRemoteIds(portal.id, ContentType.MOVIE).toSet()
+        val favSeries = dao.getFavoriteRemoteIds(portal.id, ContentType.SERIES).toSet()
+
+        val lockedLive = dao.getLockedCategoryRemoteIds(portal.id, ContentType.LIVE).toSet()
+        val lockedMovies = dao.getLockedCategoryRemoteIds(portal.id, ContentType.MOVIE).toSet()
+        val lockedSeries = dao.getLockedCategoryRemoteIds(portal.id, ContentType.SERIES).toSet()
+
+        fun applyLocks(cats: List<CategoryEntity>): List<CategoryEntity> = cats.map { cat ->
+            val locked = when (cat.contentType) {
+                ContentType.LIVE -> cat.remoteId in lockedLive
+                ContentType.MOVIE -> cat.remoteId in lockedMovies
+                ContentType.SERIES -> cat.remoteId in lockedSeries
             }
-            val current = normalizedPortal.copy(id = savedId)
-            syncPortal(current, userAgent)
+            if (locked) cat.copy(isLocked = true) else cat
         }
 
-    suspend fun syncPortal(portal: PortalEntity, userAgent: String): SyncSummary =
-        withContext(Dispatchers.IO) {
-            val favLive = dao.getFavoriteRemoteIds(portal.id, ContentType.LIVE).toSet()
-            val favMovies = dao.getFavoriteRemoteIds(portal.id, ContentType.MOVIE).toSet()
-            val favSeries = dao.getFavoriteRemoteIds(portal.id, ContentType.SERIES).toSet()
+        val stateMutex = Mutex()
+        var updatedPortal = portal.copy(
+            serverUrl = if (portal.type != PortalType.M3U_FILE) {
+                PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+            } else portal.serverUrl,
+            macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
+        )
+        var categoriesCount = 0
+        var liveCount = 0
+        var movieCount = 0
+        var seriesCount = 0
+        var epgToLoad: String? = updatedPortal.epgUrl.takeIf { it.isNotBlank() }
 
-            var updatedPortal = portal.copy(
-                serverUrl = if (portal.type != PortalType.M3U_FILE) {
-                    PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
-                } else portal.serverUrl,
-                macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
+        suspend fun commitSection(
+            type: ContentType,
+            streams: List<StreamItemEntity>,
+            extraCats: List<CategoryEntity>,
+        ) {
+            if (extraCats.isNotEmpty()) {
+                dao.insertCategories(applyLocks(extraCats))
+            }
+            dao.replacePortalStreamsForType(portal.id, type, streams)
+            val snapshot = stateMutex.withLock {
+                when (type) {
+                    ContentType.LIVE -> liveCount = streams.size
+                    ContentType.MOVIE -> movieCount = streams.size
+                    ContentType.SERIES -> seriesCount = streams.size
+                }
+                categoriesCount += extraCats.size
+                val nextPortal = updatedPortal.copy(
+                    liveCount = liveCount,
+                    movieCount = movieCount,
+                    seriesCount = seriesCount,
+                    lastSyncedAt = System.currentTimeMillis(),
+                )
+                updatedPortal = nextPortal
+                dao.updatePortal(nextPortal)
+                Triple(categoriesCount, Triple(liveCount, movieCount, seriesCount), type.name)
+            }
+            onProgress(
+                snapshot.third,
+                snapshot.first,
+                snapshot.second.first,
+                snapshot.second.second,
+                snapshot.second.third,
             )
-            val categories: List<CategoryEntity>
-            val streams: List<StreamItemEntity>
-            var epgToLoad: String? = updatedPortal.epgUrl.takeIf { it.isNotBlank() }
+        }
 
-            when (updatedPortal.type) {
-                PortalType.XTREAM -> {
-                    val res = xtreamClient.syncCatalog(
-                        portal = updatedPortal,
-                        userAgent = userAgent,
-                        favoriteLiveIds = favLive,
-                        favoriteMovieIds = favMovies,
-                        favoriteSeriesIds = favSeries,
-                    )
-                    categories = res.categories
-                    streams = res.streams
-                    val resolvedUrl = res.resolvedServerUrl.ifBlank { updatedPortal.serverUrl }
-                    updatedPortal = updatedPortal.copy(
-                        serverUrl = resolvedUrl,
-                        status = res.accountInfo.status,
-                        expiryDate = res.accountInfo.expiryDate,
-                        maxConnections = res.accountInfo.maxConnections,
-                        activeConnections = res.accountInfo.activeConnections,
-                    )
-                    if (epgToLoad.isNullOrBlank()) {
-                        val base = updatedPortal.serverUrl.trim().trimEnd('/')
-                        val u = URLEncoder.encode(updatedPortal.username, "UTF-8")
-                        val p = URLEncoder.encode(updatedPortal.password, "UTF-8")
-                        epgToLoad = "$base/xmltv.php?username=$u&password=$p"
-                    }
+        when (updatedPortal.type) {
+            PortalType.XTREAM -> {
+                val res = xtreamClient.syncCatalog(
+                    portal = updatedPortal,
+                    userAgent = userAgent,
+                    favoriteLiveIds = favLive,
+                    favoriteMovieIds = favMovies,
+                    favoriteSeriesIds = favSeries,
+                    onAccountAndCategoriesReady = { accountInfo, resolvedUrl, initialCats ->
+                        val nextUrl = resolvedUrl.ifBlank { updatedPortal.serverUrl }
+                        val preserved = applyLocks(initialCats)
+                        dao.replacePortalCategories(portal.id, preserved)
+                        stateMutex.withLock {
+                            categoriesCount = preserved.size
+                            updatedPortal = updatedPortal.copy(
+                                serverUrl = nextUrl,
+                                status = accountInfo.status,
+                                expiryDate = accountInfo.expiryDate,
+                                maxConnections = accountInfo.maxConnections,
+                                activeConnections = accountInfo.activeConnections,
+                            )
+                            dao.updatePortal(updatedPortal)
+                        }
+                        onProgress("CATEGORIES", preserved.size, liveCount, movieCount, seriesCount)
+                    },
+                    onStreamsSectionReady = { type, sectionStreams, extraCats ->
+                        commitSection(type, sectionStreams, extraCats)
+                    },
+                )
+                categoriesCount = res.categories.size
+                liveCount = res.streams.count { it.contentType == ContentType.LIVE }
+                movieCount = res.streams.count { it.contentType == ContentType.MOVIE }
+                seriesCount = res.streams.count { it.contentType == ContentType.SERIES }
+                val resolvedUrl = res.resolvedServerUrl.ifBlank { updatedPortal.serverUrl }
+                updatedPortal = updatedPortal.copy(
+                    serverUrl = resolvedUrl,
+                    status = res.accountInfo.status,
+                    expiryDate = res.accountInfo.expiryDate,
+                    maxConnections = res.accountInfo.maxConnections,
+                    activeConnections = res.accountInfo.activeConnections,
+                )
+                if (epgToLoad.isNullOrBlank()) {
+                    val base = updatedPortal.serverUrl.trim().trimEnd('/')
+                    val u = URLEncoder.encode(updatedPortal.username, "UTF-8")
+                    val p = URLEncoder.encode(updatedPortal.password, "UTF-8")
+                    epgToLoad = "$base/xmltv.php?username=$u&password=$p"
                 }
+            }
 
-                PortalType.STALKER -> {
-                    val res = stalkerClient.syncCatalog(
-                        portal = updatedPortal,
-                        userAgent = userAgent,
-                        favoriteLiveIds = favLive,
-                        favoriteMovieIds = favMovies,
-                        favoriteSeriesIds = favSeries,
-                    )
-                    categories = res.categories
-                    streams = res.streams
-                    val workingOrigin = PortalUrlHelper.extractOrigin(res.workingEndpoint)
-                    val nextUrl = if (!workingOrigin.isNullOrBlank() &&
-                        !updatedPortal.serverUrl.startsWith(workingOrigin, ignoreCase = true)
-                    ) {
-                        workingOrigin
-                    } else {
-                        updatedPortal.serverUrl
-                    }
-                    updatedPortal = updatedPortal.copy(
-                        serverUrl = nextUrl,
-                        status = res.status,
-                        expiryDate = res.expiryDate,
-                    )
-                }
+            PortalType.STALKER -> {
+                val res = stalkerClient.syncCatalog(
+                    portal = updatedPortal,
+                    userAgent = userAgent,
+                    favoriteLiveIds = favLive,
+                    favoriteMovieIds = favMovies,
+                    favoriteSeriesIds = favSeries,
+                    onCategoriesReady = { status, expiryDate, workingEndpoint, initialCats ->
+                        val workingOrigin = PortalUrlHelper.extractOrigin(workingEndpoint)
+                        val nextUrl = if (!workingOrigin.isNullOrBlank() &&
+                            !updatedPortal.serverUrl.startsWith(workingOrigin, ignoreCase = true)
+                        ) workingOrigin else updatedPortal.serverUrl
+                        val preserved = applyLocks(initialCats)
+                        dao.replacePortalCategories(portal.id, preserved)
+                        stateMutex.withLock {
+                            categoriesCount = preserved.size
+                            updatedPortal = updatedPortal.copy(
+                                serverUrl = nextUrl,
+                                status = status,
+                                expiryDate = expiryDate,
+                            )
+                            dao.updatePortal(updatedPortal)
+                        }
+                        onProgress("CATEGORIES", preserved.size, liveCount, movieCount, seriesCount)
+                    },
+                    onStreamsSectionReady = { type, sectionStreams, extraCats ->
+                        commitSection(type, sectionStreams, extraCats)
+                    },
+                )
+                categoriesCount = res.categories.size
+                liveCount = res.streams.count { it.contentType == ContentType.LIVE }
+                movieCount = res.streams.count { it.contentType == ContentType.MOVIE }
+                seriesCount = res.streams.count { it.contentType == ContentType.SERIES }
+                val workingOrigin = PortalUrlHelper.extractOrigin(res.workingEndpoint)
+                val nextUrl = if (!workingOrigin.isNullOrBlank() &&
+                    !updatedPortal.serverUrl.startsWith(workingOrigin, ignoreCase = true)
+                ) workingOrigin else updatedPortal.serverUrl
+                updatedPortal = updatedPortal.copy(
+                    serverUrl = nextUrl,
+                    status = res.status,
+                    expiryDate = res.expiryDate,
+                )
+            }
 
-                PortalType.M3U_URL -> {
-                    val (resolvedUrl, parsed) = fetchAndParseM3uUrl(
+            PortalType.M3U_URL -> {
+                val (resolvedUrl, parsed) = fetchAndParseM3uUrl(
+                    portalId = portal.id,
+                    rawUrl = updatedPortal.serverUrl,
+                    userAgent = userAgent,
+                    favLive = favLive,
+                    favMovies = favMovies,
+                    favSeries = favSeries,
+                )
+                val preservedCats = applyLocks(parsed.categories)
+                dao.replacePortalCatalog(portal.id, preservedCats, parsed.streams)
+                categoriesCount = preservedCats.size
+                liveCount = parsed.streams.count { it.contentType == ContentType.LIVE }
+                movieCount = parsed.streams.count { it.contentType == ContentType.MOVIE }
+                seriesCount = parsed.streams.count { it.contentType == ContentType.SERIES }
+                if (epgToLoad.isNullOrBlank()) epgToLoad = parsed.epgUrl
+                updatedPortal = updatedPortal.copy(
+                    serverUrl = resolvedUrl,
+                    status = "Active",
+                    epgUrl = epgToLoad.orEmpty(),
+                )
+                onProgress("DONE", categoriesCount, liveCount, movieCount, seriesCount)
+            }
+
+            PortalType.M3U_FILE -> {
+                val uri = Uri.parse(portal.localFileUri)
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open selected M3U file")
+                val parsed = input.use {
+                    M3uParser.parse(
                         portalId = portal.id,
-                        rawUrl = updatedPortal.serverUrl,
-                        userAgent = userAgent,
-                        favLive = favLive,
-                        favMovies = favMovies,
-                        favSeries = favSeries,
-                    )
-                    categories = parsed.categories
-                    streams = parsed.streams
-                    if (epgToLoad.isNullOrBlank()) epgToLoad = parsed.epgUrl
-                    updatedPortal = updatedPortal.copy(
-                        serverUrl = resolvedUrl,
-                        status = "Active",
-                        epgUrl = epgToLoad.orEmpty(),
+                        inputStream = it,
+                        favoriteLiveIds = favLive,
+                        favoriteMovieIds = favMovies,
+                        favoriteSeriesIds = favSeries,
                     )
                 }
-
-                PortalType.M3U_FILE -> {
-                    val uri = Uri.parse(portal.localFileUri)
-                    val input = context.contentResolver.openInputStream(uri)
-                        ?: throw IllegalStateException("Cannot open selected M3U file")
-                    val parsed = input.use {
-                        M3uParser.parse(
-                            portalId = portal.id,
-                            inputStream = it,
-                            favoriteLiveIds = favLive,
-                            favoriteMovieIds = favMovies,
-                            favoriteSeriesIds = favSeries,
-                        )
-                    }
-                    categories = parsed.categories
-                    streams = parsed.streams
-                    if (epgToLoad.isNullOrBlank()) epgToLoad = parsed.epgUrl
-                    updatedPortal = portal.copy(
-                        status = "Active",
-                        epgUrl = epgToLoad.orEmpty(),
-                    )
-                }
+                val preservedCats = applyLocks(parsed.categories)
+                dao.replacePortalCatalog(portal.id, preservedCats, parsed.streams)
+                categoriesCount = preservedCats.size
+                liveCount = parsed.streams.count { it.contentType == ContentType.LIVE }
+                movieCount = parsed.streams.count { it.contentType == ContentType.MOVIE }
+                seriesCount = parsed.streams.count { it.contentType == ContentType.SERIES }
+                if (epgToLoad.isNullOrBlank()) epgToLoad = parsed.epgUrl
+                updatedPortal = portal.copy(
+                    status = "Active",
+                    epgUrl = epgToLoad.orEmpty(),
+                )
+                onProgress("DONE", categoriesCount, liveCount, movieCount, seriesCount)
             }
-
-            dao.replacePortalCatalog(portal.id, categories, streams)
-
-            val liveCount = streams.count { it.contentType == ContentType.LIVE }
-            val movieCount = streams.count { it.contentType == ContentType.MOVIE }
-            val seriesCount = streams.count { it.contentType == ContentType.SERIES }
-
-            val finalized = updatedPortal.copy(
-                lastSyncedAt = System.currentTimeMillis(),
-                liveCount = liveCount,
-                movieCount = movieCount,
-                seriesCount = seriesCount,
-            )
-            dao.updatePortal(finalized)
-
-            // Best-effort XMLTV refresh if available
-            if (!epgToLoad.isNullOrBlank()) {
-                runCatching { refreshXmltvEpg(finalized.id, epgToLoad, userAgent) }
-            }
-
-            SyncSummary(
-                portal = finalized,
-                liveCount = liveCount,
-                movieCount = movieCount,
-                seriesCount = seriesCount,
-            )
         }
+
+        val finalized = updatedPortal.copy(
+            lastSyncedAt = System.currentTimeMillis(),
+            liveCount = liveCount,
+            movieCount = movieCount,
+            seriesCount = seriesCount,
+        )
+        dao.updatePortal(finalized)
+
+        SyncSummary(
+            portal = finalized,
+            liveCount = liveCount,
+            movieCount = movieCount,
+            seriesCount = seriesCount,
+            categoriesCount = categoriesCount,
+            epgUrlToLoad = epgToLoad,
+        )
+    }
+
+    suspend fun loadCategoryOnDemand(
+        portal: PortalEntity,
+        contentType: ContentType,
+        categoryId: String,
+        categoryName: String,
+        userAgent: String,
+    ): Int = withContext(Dispatchers.IO) {
+        if (categoryId.isBlank() || categoryId == "ALL" || categoryId == "FAV") return@withContext 0
+        val existingCount = dao.countStreamsForCategory(portal.id, contentType, categoryId)
+        if (existingCount > 0) return@withContext existingCount
+
+        val favIds = dao.getFavoriteRemoteIds(portal.id, contentType).toSet()
+        val fetched = when (portal.type) {
+            PortalType.XTREAM -> xtreamClient.fetchCategoryStreams(
+                portal = portal,
+                contentType = contentType,
+                categoryId = categoryId,
+                categoryName = categoryName,
+                userAgent = userAgent,
+                favoriteIds = favIds,
+            )
+            PortalType.STALKER -> stalkerClient.fetchCategoryStreams(
+                portal = portal,
+                contentType = contentType,
+                categoryId = categoryId,
+                categoryName = categoryName,
+                userAgent = userAgent,
+                favoriteIds = favIds,
+                maxPages = 12,
+            )
+            else -> emptyList()
+        }
+        if (fetched.isNotEmpty()) {
+            fetched.chunked(500).forEach { chunk ->
+                dao.insertStreams(chunk)
+            }
+        }
+        fetched.size
+    }
 
     private fun fetchAndParseM3uUrl(
         portalId: Long,
@@ -290,25 +435,32 @@ class IptvRepository(
                         if (!resp.isSuccessful) {
                             throw IOException("HTTP ${resp.code}")
                         }
-                        val bytes = resp.body?.bytes() ?: ByteArray(0)
-                        if (bytes.isEmpty()) {
-                            throw IllegalStateException("Empty M3U playlist response")
+                        val rawStream = resp.body?.byteStream()
+                            ?: throw IllegalStateException("Empty M3U playlist response")
+                        BufferedInputStream(rawStream, 64 * 1024).use { buffered ->
+                            buffered.mark(512)
+                            val peek = ByteArray(256)
+                            val readCount = buffered.read(peek)
+                            if (readCount <= 0) {
+                                throw IllegalStateException("Empty M3U playlist response")
+                            }
+                            val head = String(peek, 0, readCount, Charsets.UTF_8).trim().lowercase()
+                            if (head.startsWith("<!doctype html") || head.startsWith("<html")) {
+                                throw IllegalStateException("Server returned HTML instead of an M3U playlist")
+                            }
+                            buffered.reset()
+                            val result = M3uParser.parse(
+                                portalId = portalId,
+                                inputStream = buffered,
+                                favoriteLiveIds = favLive,
+                                favoriteMovieIds = favMovies,
+                                favoriteSeriesIds = favSeries,
+                            )
+                            if (result.streams.isEmpty()) {
+                                throw IllegalStateException("No playable channels found in M3U playlist")
+                            }
+                            result
                         }
-                        val head = String(bytes, 0, minOf(bytes.size, 256), Charsets.UTF_8).trim().lowercase()
-                        if (head.startsWith("<!doctype html") || head.startsWith("<html")) {
-                            throw IllegalStateException("Server returned HTML instead of an M3U playlist")
-                        }
-                        val result = M3uParser.parse(
-                            portalId = portalId,
-                            inputStream = ByteArrayInputStream(bytes),
-                            favoriteLiveIds = favLive,
-                            favoriteMovieIds = favMovies,
-                            favoriteSeriesIds = favSeries,
-                        )
-                        if (result.streams.isEmpty()) {
-                            throw IllegalStateException("No playable channels found in M3U playlist")
-                        }
-                        result
                     }
                     return url to parsed
                 } catch (e: UnknownHostException) {
