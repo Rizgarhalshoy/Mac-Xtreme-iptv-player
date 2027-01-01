@@ -10,7 +10,6 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.localization.AppLanguage
 import com.example.ui.theme.AccentTheme
-import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -43,15 +42,12 @@ enum class BufferProfile(val key: String, val minMs: Int, val maxMs: Int, val pl
 
 enum class PlayerEngineMode(val key: String) {
     AUTO("auto"),
-    MPV("mpv"),
+    VLC("vlc"),
     EXO("exo");
 
     companion object {
-        fun fromKey(key: String): PlayerEngineMode = when (key.lowercase()) {
-            "mpv", "vlc" -> MPV
-            "exo" -> EXO
-            else -> AUTO
-        }
+        fun fromKey(key: String): PlayerEngineMode =
+            entries.firstOrNull { it.key == key } ?: AUTO
     }
 }
 
@@ -69,7 +65,6 @@ enum class DecoderMode(val key: String) {
 data class AppPreferences(
     val language: AppLanguage = AppLanguage.KURDISH,
     val activePortalId: Long = -1L,
-    val themeMode: ThemeMode = ThemeMode.DARK,
     val accentTheme: AccentTheme = AccentTheme.CYAN_SKY,
     val aspectRatioMode: AspectRatioMode = AspectRatioMode.FIT,
     val playerEngineMode: PlayerEngineMode = PlayerEngineMode.AUTO,
@@ -90,7 +85,6 @@ class PreferencesRepository(private val context: Context) {
     private object Keys {
         val LANGUAGE = stringPreferencesKey("language")
         val ACTIVE_PORTAL_ID = longPreferencesKey("active_portal_id")
-        val THEME_MODE = stringPreferencesKey("theme_mode")
         val ACCENT_THEME = stringPreferencesKey("accent_theme")
         val ASPECT_RATIO = stringPreferencesKey("aspect_ratio")
         val PLAYER_ENGINE = stringPreferencesKey("player_engine")
@@ -110,7 +104,6 @@ class PreferencesRepository(private val context: Context) {
         AppPreferences(
             language = AppLanguage.fromCode(prefs[Keys.LANGUAGE] ?: AppLanguage.KURDISH.code),
             activePortalId = prefs[Keys.ACTIVE_PORTAL_ID] ?: -1L,
-            themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.key),
             accentTheme = AccentTheme.fromKey(prefs[Keys.ACCENT_THEME] ?: AccentTheme.CYAN_SKY.key),
             aspectRatioMode = AspectRatioMode.fromKey(prefs[Keys.ASPECT_RATIO] ?: AspectRatioMode.FIT.key),
             playerEngineMode = PlayerEngineMode.fromKey(prefs[Keys.PLAYER_ENGINE] ?: PlayerEngineMode.AUTO.key),
@@ -133,10 +126,6 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setActivePortalId(portalId: Long) {
         context.kurdStbPrefs.edit { it[Keys.ACTIVE_PORTAL_ID] = portalId }
-    }
-
-    suspend fun setThemeMode(mode: ThemeMode) {
-        context.kurdStbPrefs.edit { it[Keys.THEME_MODE] = mode.key }
     }
 
     suspend fun setAccentTheme(theme: AccentTheme) {

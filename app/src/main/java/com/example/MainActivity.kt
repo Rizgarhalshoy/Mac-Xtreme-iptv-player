@@ -74,7 +74,6 @@ import com.example.localization.LocalAppStrings
 import com.example.localization.stringsFor
 import com.example.ui.components.AddEditPortalDialog
 import com.example.ui.components.BulkImportPortalsDialog
-import com.example.ui.components.KurdishSignatureBanner
 import com.example.ui.components.PinDialog
 import com.example.ui.components.QuickStreamDialog
 import com.example.ui.screens.EpgGuideScreen
@@ -93,7 +92,6 @@ import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.ThemeMode
 import com.example.ui.viewmodel.AppOverlayScreen
 import com.example.ui.viewmodel.MainTab
 import com.example.ui.viewmodel.MainViewModel
@@ -193,26 +191,12 @@ fun KurdStbApp(
         uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
 
-    val isDarkTheme = preferences.themeMode == ThemeMode.DARK
-    LaunchedEffect(isDarkTheme) {
-        val activity = context as? ComponentActivity ?: return@LaunchedEffect
-        val style = if (isDarkTheme) {
-            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-        } else {
-            SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
-        }
-        activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
-    }
-
     CompositionLocalProvider(
         LocalAppLanguage provides preferences.language,
         LocalAppStrings provides strings,
         LocalLayoutDirection provides preferences.language.layoutDirection,
     ) {
-        KurdStbTheme(
-            accentTheme = preferences.accentTheme,
-            themeMode = preferences.themeMode,
-        ) {
+        KurdStbTheme(accentTheme = preferences.accentTheme) {
             val navItems = listOf(
                 NavItem(MainTab.HOME, strings.navHome, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
                 NavItem(MainTab.LIVE, strings.navLive, Icons.Rounded.LiveTv, Icons.Outlined.LiveTv, "nav_live"),
@@ -313,7 +297,7 @@ fun KurdStbApp(
                                     .fillMaxHeight(),
                                 contentAlignment = Alignment.TopCenter,
                             ) {
-                                Column(
+                                Box(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .widthIn(max = if (useRail) 1600.dp else 680.dp)
@@ -321,13 +305,7 @@ fun KurdStbApp(
                                             if (isTelevision) Modifier.padding(horizontal = 20.dp, vertical = 12.dp) else Modifier
                                         ),
                                 ) {
-                                    KurdishSignatureBanner()
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxWidth(),
-                                    ) {
-                                        Crossfade(targetState = selectedTab, label = "tab_crossfade") { tab ->
+                                    Crossfade(targetState = selectedTab, label = "tab_crossfade") { tab ->
                                         when (tab) {
                                             MainTab.HOME -> HomeScreen(
                                                 activePortal = activePortal,
@@ -338,8 +316,6 @@ fun KurdStbApp(
                                                 favorites = favorites,
                                                 watchHistory = watchHistory,
                                                 isSyncing = isSyncing,
-                                                isDarkTheme = isDarkTheme,
-                                                onToggleTheme = viewModel::toggleThemeMode,
                                                 onToggleLanguage = viewModel::toggleLanguage,
                                                 onOpenSettings = viewModel::openSettings,
                                                 onAddPortal = viewModel::openAddPortalDialog,
@@ -414,7 +390,6 @@ fun KurdStbApp(
                                                 onPlayCatchup = { ch, prog -> viewModel.playCatchup(context, ch, prog) },
                                             )
                                         }
-                                        }
                                     }
                                 }
                             }
@@ -440,7 +415,6 @@ fun KurdStbApp(
                         onSwitchPortal = viewModel::switchPortal,
                         onSyncPortal = viewModel::syncPortal,
                         onDeletePortal = viewModel::deletePortal,
-                        onSelectThemeMode = viewModel::setThemeMode,
                         onSelectAccentTheme = viewModel::setAccentTheme,
                         onSelectAspectRatio = viewModel::setAspectRatio,
                         onSelectPlayerEngine = viewModel::setPlayerEngineMode,
@@ -493,7 +467,7 @@ fun KurdStbApp(
                             onSelectChannel = { ch -> viewModel.playStreamItem(context, ch) },
                             onOpenExternalPlayer = { url, title -> viewModel.launchExternalPlayer(context, url, title) },
                             onRefreshStreamLink = if (activePortal?.type == com.example.data.local.PortalType.STALKER && overlay.request.cmd.isNotBlank()) {
-                                { onResult -> viewModel.refreshActivePlayerLink(overlay.request, onResult) }
+                                { viewModel.refreshActivePlayerLink(overlay.request) }
                             } else null,
                             onEngineModeChanged = viewModel::setPlayerEngineMode,
                             onDecoderModeChanged = viewModel::setDecoderMode,

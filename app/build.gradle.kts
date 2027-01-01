@@ -14,7 +14,7 @@ android {
 
   defaultConfig {
     applicationId = "com.aistudio.kurdstb.kvnrtx"
-    minSdk = 26
+    minSdk = 24
     targetSdk = 37
     versionCode = 1
     versionName = "1.0"
@@ -118,7 +118,7 @@ dependencies {
   implementation(libs.androidx.media3.exoplayer.smoothstreaming)
   implementation(libs.androidx.media3.ui)
   implementation(libs.androidx.media3.datasource.okhttp)
-  implementation(libs.dev.jdtech.mpv.libmpv)
+  implementation(libs.org.videolan.libvlc.all)
   implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:

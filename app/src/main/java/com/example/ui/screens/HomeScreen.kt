@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,9 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarMonth
-import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
@@ -77,11 +74,7 @@ import com.example.ui.components.PosterArtwork
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StreamLogoCard
 import com.example.ui.components.tvFocusable
-import com.example.ui.components.formatPortalExpiry
-import com.example.ui.components.isPortalExpired
-import com.example.ui.components.isPortalExpiringSoon
 import com.example.ui.theme.CatchupTeal
-import com.example.ui.theme.ErrorRose
 import com.example.ui.theme.MonoFamily
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianBorder
@@ -103,8 +96,6 @@ fun HomeScreen(
     favorites: List<StreamItemEntity>,
     watchHistory: List<WatchHistoryEntity>,
     isSyncing: Boolean,
-    isDarkTheme: Boolean = true,
-    onToggleTheme: () -> Unit = {},
     onToggleLanguage: () -> Unit,
     onOpenSettings: () -> Unit,
     onAddPortal: (PortalType) -> Unit,
@@ -165,18 +156,8 @@ fun HomeScreen(
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     LanguageTogglePill(onToggle = onToggleLanguage)
-                    IconButton(
-                        onClick = onToggleTheme,
-                        modifier = Modifier.testTag("home_theme_toggle_button"),
-                    ) {
-                        Icon(
-                            imageVector = if (isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                            contentDescription = if (isDarkTheme) strings.themeLight else strings.themeDark,
-                            tint = if (isDarkTheme) RatingAmber else MaterialTheme.colorScheme.primary,
-                        )
-                    }
                     IconButton(
                         onClick = onOpenSettings,
                         modifier = Modifier.testTag("home_settings_button"),
@@ -383,45 +364,40 @@ private fun HeroPortalCard(
         painterResource(R.drawable.img_hero_cinema)
     } else null
 
-    val heroBg = Color(0xFF090C12)
-    val heroBorder = Color(0xFF283750)
-    val heroTextPrimary = Color(0xFFF3F7FD)
-    val heroTextSecondary = Color(0xFFB6C4D8)
-
     Surface(
         shape = RoundedCornerShape(24.dp),
-        color = Color(0xFF111722),
-        border = BorderStroke(1.dp, heroBorder),
+        color = ObsidianSurfaceElevated,
+        border = BorderStroke(1.dp, ObsidianBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = if (activePortal == null) 196.dp else 178.dp),
+            .height(if (activePortal == null) 196.dp else 184.dp),
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
+        Box(modifier = Modifier.fillMaxSize()) {
             AsyncImage(
                 model = R.drawable.img_hero_cinema,
                 contentDescription = null,
                 placeholder = previewPainter,
                 error = previewPainter,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.matchParentSize(),
+                modifier = Modifier.fillMaxSize(),
             )
             Box(
                 modifier = Modifier
-                    .matchParentSize()
+                    .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
                             listOf(
-                                heroBg.copy(alpha = 0.25f),
-                                heroBg.copy(alpha = 0.90f),
+                                ObsidianBg.copy(alpha = 0.25f),
+                                ObsidianBg.copy(alpha = 0.88f),
                             )
                         )
                     )
             )
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .fillMaxSize()
                     .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 if (activePortal == null) {
                     Surface(
@@ -435,7 +411,7 @@ private fun HeroPortalCard(
                                 fontFamily = MonoFamily,
                                 fontWeight = FontWeight.Bold,
                             ),
-                            color = Color(0xFF38BDF8),
+                            color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
@@ -443,13 +419,13 @@ private fun HeroPortalCard(
                         Text(
                             text = strings.welcomeTitle,
                             style = MaterialTheme.typography.headlineMedium,
-                            color = heroTextPrimary,
+                            color = TextPrimary,
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = strings.welcomeDescription,
                             style = MaterialTheme.typography.bodySmall,
-                            color = heroTextSecondary,
+                            color = TextSecondary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -532,8 +508,8 @@ private fun HeroPortalCard(
                             Surface(
                                 onClick = onOpenSettings,
                                 shape = RoundedCornerShape(10.dp),
-                                color = heroBg.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, heroBorder),
+                                color = ObsidianBg.copy(alpha = 0.65f),
+                                border = BorderStroke(1.dp, ObsidianBorder),
                                 modifier = Modifier.testTag("home_switch_portals_button"),
                             ) {
                                 Row(
@@ -544,15 +520,15 @@ private fun HeroPortalCard(
                                     Text(
                                         text = "${strings.portals} ($portalCount)",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = heroTextPrimary,
+                                        color = TextPrimary,
                                     )
                                 }
                             }
                             Surface(
                                 onClick = onSyncPortal,
                                 shape = RoundedCornerShape(10.dp),
-                                color = heroBg.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, heroBorder),
+                                color = ObsidianBg.copy(alpha = 0.65f),
+                                border = BorderStroke(1.dp, ObsidianBorder),
                                 modifier = Modifier.testTag("sync_portal_button"),
                             ) {
                                 Box(
@@ -563,13 +539,13 @@ private fun HeroPortalCard(
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(16.dp),
                                             strokeWidth = 2.dp,
-                                            color = Color(0xFF38BDF8),
+                                            color = MaterialTheme.colorScheme.primary,
                                         )
                                     } else {
                                         Icon(
                                             imageVector = Icons.Rounded.Sync,
                                             contentDescription = strings.syncNow,
-                                            tint = Color(0xFF38BDF8),
+                                            tint = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.size(18.dp),
                                         )
                                     }
@@ -582,51 +558,26 @@ private fun HeroPortalCard(
                         Text(
                             text = activePortal.name,
                             style = MaterialTheme.typography.headlineMedium,
-                            color = heroTextPrimary,
+                            color = TextPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.clickable(onClick = onOpenSettings),
                         )
-                        Spacer(Modifier.height(6.dp))
-                        val expiryLabel = formatPortalExpiry(activePortal, strings.unlimited, strings.unknown)
-                        val expired = isPortalExpired(activePortal.expiryDate)
-                        val expiringSoon = isPortalExpiringSoon(activePortal.expiryDate)
-                        val isUnknown = activePortal.expiryDate.isBlank()
-                        val expiryColor = when {
-                            expired -> Color(0xFFFB7185)
-                            expiringSoon -> RatingAmber
-                            isUnknown -> heroTextSecondary
-                            else -> Color(0xFF34D399)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = heroBg.copy(alpha = 0.74f),
-                            border = BorderStroke(1.dp, heroBorder),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = if (expired) "${strings.expired}: $expiryLabel" else strings.expiresOn(expiryLabel),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = MonoFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = expiryColor,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                        if (activePortal.expiryDate.isNotBlank() || activePortal.maxConnections.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (activePortal.expiryDate.isNotBlank()) {
+                                    Text(
+                                        text = strings.expiresOn(activePortal.expiryDate),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                                        color = TextSecondary,
+                                    )
+                                }
                                 if (activePortal.maxConnections.isNotBlank()) {
                                     Text(
                                         text = strings.maxConnections("${activePortal.activeConnections.ifBlank { "0" }}/${activePortal.maxConnections}"),
                                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
-                                        color = heroTextSecondary,
-                                        maxLines = 1,
+                                        color = TextSecondary,
                                     )
                                 }
                             }
@@ -636,7 +587,7 @@ private fun HeroPortalCard(
                             Text(
                                 text = strings.channelsCount(liveCount),
                                 style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF38BDF8),
+                                color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
                                 text = strings.moviesCount(movieCount),

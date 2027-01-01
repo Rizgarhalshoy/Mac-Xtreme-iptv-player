@@ -12,14 +12,9 @@ import java.util.concurrent.TimeUnit
 
 class AppContainer(application: Application) {
 
-    val stalkerCookieJar: com.example.data.remote.StalkerCookieJar by lazy {
-        com.example.data.remote.StalkerCookieJar()
-    }
-
     val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(SmartDns())
-            .cookieJar(stalkerCookieJar)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)

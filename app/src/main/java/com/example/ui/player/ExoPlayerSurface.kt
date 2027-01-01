@@ -87,7 +87,6 @@ fun ExoPlayerSurface(
     onBehindLiveWindow: () -> Boolean,
     onError: (PlaybackException) -> Unit,
     modifier: Modifier = Modifier,
-    onFpsChanged: (Double) -> Unit = {},
 ) {
     val context = LocalContext.current
     val currentOnIsPlaying = rememberUpdatedState(onIsPlayingChanged)
@@ -98,7 +97,6 @@ fun ExoPlayerSurface(
     val currentOnTracks = rememberUpdatedState(onTracksUpdated)
     val currentOnBehindLive = rememberUpdatedState(onBehindLiveWindow)
     val currentOnError = rememberUpdatedState(onError)
-    val currentOnFps = rememberUpdatedState(onFpsChanged)
 
     val exoPlayer = remember(attempt, bufferProfile, decoderMode, reloadKey) {
         StreamPlayerEngine.buildPlayer(
@@ -163,12 +161,6 @@ fun ExoPlayerSurface(
                                 groupIndex = groupIdx,
                                 trackIndex = 0,
                             )
-                        }
-                        C.TRACK_TYPE_VIDEO -> {
-                            val format = group.mediaTrackGroup.getFormat(0)
-                            if (group.isSelected && format.frameRate > 1f) {
-                                currentOnFps.value(format.frameRate.toDouble())
-                            }
                         }
                     }
                 }

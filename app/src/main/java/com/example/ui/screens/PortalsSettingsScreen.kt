@@ -32,13 +32,11 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Search
@@ -83,9 +81,6 @@ import com.example.localization.LocalAppStrings
 import com.example.ui.components.PinDialog
 import com.example.ui.components.PortalTypeBadge
 import com.example.ui.components.QualityBadge
-import com.example.ui.components.formatPortalExpiry
-import com.example.ui.components.isPortalExpired
-import com.example.ui.components.isPortalExpiringSoon
 import com.example.ui.theme.AccentTheme
 import com.example.ui.theme.ErrorRose
 import com.example.ui.theme.MonoFamily
@@ -94,11 +89,9 @@ import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.OnlineEmerald
-import com.example.ui.theme.RatingAmber
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.ThemeMode
 
 @Composable
 fun PortalsSettingsScreen(
@@ -115,7 +108,6 @@ fun PortalsSettingsScreen(
     onSwitchPortal: (Long) -> Unit,
     onSyncPortal: (PortalEntity) -> Unit,
     onDeletePortal: (PortalEntity) -> Unit,
-    onSelectThemeMode: (ThemeMode) -> Unit = {},
     onSelectAccentTheme: (AccentTheme) -> Unit,
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
     onSelectPlayerEngine: (PlayerEngineMode) -> Unit = {},
@@ -387,52 +379,6 @@ fun PortalsSettingsScreen(
             // Appearance Section
             item {
                 SettingsSectionCard(title = strings.appearanceSection) {
-                    Text(strings.themeModeTitle, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        val themeOptions = listOf(
-                            Triple(ThemeMode.DARK, strings.themeDark, Icons.Rounded.DarkMode),
-                            Triple(ThemeMode.LIGHT, strings.themeLight, Icons.Rounded.LightMode),
-                        )
-                        themeOptions.forEach { (mode, label, icon) ->
-                            val selected = preferences.themeMode == mode
-                            Surface(
-                                onClick = { onSelectThemeMode(mode) },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else ObsidianBg,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (selected) MaterialTheme.colorScheme.primary else ObsidianBorder,
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("settings_theme_${mode.key}"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = null,
-                                        tint = if (selected) MaterialTheme.colorScheme.primary else TextSecondary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (selected) MaterialTheme.colorScheme.primary else TextPrimary,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
                     Text(strings.accentColorTitle, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -495,8 +441,8 @@ fun PortalsSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val engines = listOf(
-                            PlayerEngineMode.AUTO to if (isKurdish) "خۆکار (MPV + EXO)" else "Auto (MPV + EXO)",
-                            PlayerEngineMode.MPV to if (isKurdish) "mpv HEVC/H.265" else "mpv-android HEVC/H.265",
+                            PlayerEngineMode.AUTO to if (isKurdish) "خۆکار (دوانە)" else "Auto (Dual)",
+                            PlayerEngineMode.VLC to if (isKurdish) "VLC بەهێز" else "LibVLC Universal",
                             PlayerEngineMode.EXO to "ExoPlayer Pro",
                         )
                         engines.forEach { (mode, label) ->
@@ -699,64 +645,6 @@ fun PortalsSettingsScreen(
                         )
                     }
                     Spacer(Modifier.height(12.dp))
-                    if (activePortal != null) {
-                        val expiryLabel = formatPortalExpiry(activePortal, strings.unlimited, strings.unknown)
-                        val expired = isPortalExpired(activePortal.expiryDate)
-                        val expiringSoon = isPortalExpiringSoon(activePortal.expiryDate)
-                        val isUnknown = activePortal.expiryDate.isBlank()
-                        val expiryColor = when {
-                            expired -> ErrorRose
-                            expiringSoon -> RatingAmber
-                            isUnknown -> TextSecondary
-                            else -> OnlineEmerald
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = ObsidianBg,
-                            border = BorderStroke(1.dp, ObsidianBorder),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Text(
-                                    text = "${activePortal.name} (${activePortal.type.name})",
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                    color = TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = if (activePortal.type == PortalType.M3U_FILE) {
-                                        activePortal.localFileUri.substringAfterLast('/')
-                                    } else {
-                                        activePortal.serverUrl
-                                    },
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
-                                    color = TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = if (expired) "${strings.expired}: $expiryLabel" else strings.expiresOn(expiryLabel),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = MonoFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = expiryColor,
-                                )
-                                if (activePortal.maxConnections.isNotBlank()) {
-                                    Text(
-                                        text = strings.maxConnections("${activePortal.activeConnections.ifBlank { "0" }}/${activePortal.maxConnections}"),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
-                                        color = TextSecondary,
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(12.dp))
-                    }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = ObsidianBg,
@@ -765,7 +653,7 @@ fun PortalsSettingsScreen(
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
                                 text = strings.createdByText,
@@ -964,35 +852,18 @@ private fun PortalItemCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val expiryLabel = formatPortalExpiry(portal, strings.unlimited, strings.unknown)
-            val expired = isPortalExpired(portal.expiryDate)
-            val expiringSoon = isPortalExpiringSoon(portal.expiryDate)
-            val isUnknown = portal.expiryDate.isBlank()
-            val expiryColor = when {
-                expired -> ErrorRose
-                expiringSoon -> RatingAmber
-                isUnknown -> TextSecondary
-                else -> OnlineEmerald
-            }
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                QualityBadge(
-                    label = if (expired) "${strings.expired}: $expiryLabel" else strings.expiresOn(expiryLabel),
-                    containerColor = expiryColor.copy(alpha = 0.14f),
-                    contentColor = expiryColor,
+            if (portal.macAddress.isNotBlank() && portal.type == PortalType.STALKER) {
+                Text(
+                    text = portal.macAddress,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                    color = MaterialTheme.colorScheme.primary,
                 )
-                if (portal.maxConnections.isNotBlank()) {
-                    Text(
-                        text = strings.maxConnections("${portal.activeConnections.ifBlank { "0" }}/${portal.maxConnections}"),
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
-                        color = TextSecondary,
-                        maxLines = 1,
-                    )
-                }
+            } else if (portal.username.isNotBlank() && portal.type == PortalType.XTREAM) {
+                Text(
+                    text = "User: ${portal.username}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
+                    color = MaterialTheme.colorScheme.primary,
+                )
             }
             Spacer(Modifier.height(6.dp))
             Row(
