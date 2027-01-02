@@ -375,13 +375,15 @@ fun PlayerScreen(
             }
         }
 
-        // Run silent offscreen WebView verification ONLY on genuine Cloudflare browser/JS challenges
-        // (NEVER on HTTP 520-526 origin server errors, which only return blank/error pages!)
+        // Automatically accept/refresh the WebView cookie session once on Cloudflare challenges,
+        // HTTP 403/503, or HTTP 520-526 origin rejections so users don't have to tap Verify manually.
         val hitFromProxyStream = isProxied && localStreamProxy?.lastHitCloudflare == true
-        val isGenuineCloudflareChallenge = !isOrigin52xError(detailedMessage) && (
-            hitFromProxyStream || isGenuineCloudflareMsg(detailedMessage)
-            )
-        if (isGenuineCloudflareChallenge && stalkerCookieJar != null && !hasAttemptedSilentCfVerify && !isRunningSilentCfVerify) {
+        val needsAutoSessionAccept = hitFromProxyStream ||
+            isGenuineCloudflareMsg(detailedMessage) ||
+            isOrigin52xError(detailedMessage) ||
+            detailedMessage.contains("HTTP 403", ignoreCase = true) ||
+            detailedMessage.contains("HTTP 503", ignoreCase = true)
+        if (needsAutoSessionAccept && stalkerCookieJar != null && !hasAttemptedSilentCfVerify && !isRunningSilentCfVerify) {
             startSilentCfVerify(detailedMessage, fromStreamHost = hitFromProxyStream)
             return
         }
@@ -1356,7 +1358,14 @@ fun PlayerScreen(
             val explicitCfRejection = pendingCfErrorText?.let {
                 isGenuineCloudflareMsg(it) || it.contains("403") || it.contains("503")
             } == true
-            val shouldForceFresh = explicitCfRejection || verifyAgeMs == null || verifyAgeMs > 120_000L
+            val is52xAttempt = pendingCfErrorText?.let { isOrigin52xError(it) } == true
+            // On HTTP 520-526, keep existing fresh cookies (< 5 min) first so auto-accept can reuse them immediately!
+            val shouldForceFresh = when {
+                is52xAttempt && verifyAgeMs != null && verifyAgeMs < 300_000L -> false
+                explicitCfRejection -> true
+                verifyAgeMs == null || verifyAgeMs > 300_000L -> true
+                else -> false
+            }
             SilentCloudflareAutoVerify(
                 targetUrl = resolvedVerifyTarget,
                 alternateStreamUrl = activeStreamUrl,
@@ -1414,7 +1423,7 @@ fun PlayerScreen(
                 alternateStreamUrl = activeStreamUrl,
                 cookieJar = stalkerCookieJar,
                 isKurdish = strings.back == "گەڕانەوە",
-                forceFreshClearance = true,
+                forceFreshClearance = !stalkerCookieJar.hasRecentVerification(resolvedVerifyTarget),
                 onVerified = {
                     showCloudflareVerify = false
                     pendingCfErrorText = null

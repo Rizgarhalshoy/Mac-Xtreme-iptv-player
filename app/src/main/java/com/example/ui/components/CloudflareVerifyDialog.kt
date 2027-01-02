@@ -159,7 +159,13 @@ fun CloudflareVerifyDialog(
             runCatching { wv.settings.userAgentString }.getOrNull()
         )
 
-        if (isManual || hasFreshClearance) {
+        val hasSessionCookies = mergedCookies.keys.any { k ->
+            val l = k.lowercase(Locale.US)
+            l == "cf_clearance" || l == "__cf_bm" || l == "_cfuvid" ||
+                l == "phpsessid" || l == "mac" || l == "token" || l.startsWith("cf_")
+        }
+        val shouldAccept = isManual || hasFreshClearance || hasSessionCookies
+        if (shouldAccept) {
             runCatching { cookieManager.flush() }
             var totalImported = 0
             if (combined.isNotBlank()) {
@@ -176,7 +182,7 @@ fun CloudflareVerifyDialog(
                     cookieJar.importCookieString(alternateStreamUrl, combined, ua)
                 }
             }
-            if (hasFreshClearance || !clearanceVal.isNullOrBlank()) {
+            if (hasFreshClearance || !clearanceVal.isNullOrBlank() || hasSessionCookies) {
                 cookieJar.markCloudflareHost(activeUrl)
                 cookieJar.markCloudflareHost(initialUrl)
                 if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
@@ -373,9 +379,17 @@ fun CloudflareVerifyDialog(
                                         val clearanceVal = merged.entries.firstOrNull { it.key.equals("cf_clearance", true) }?.value
                                         val hasFreshClearance = !clearanceVal.isNullOrBlank() &&
                                             (!forceFreshClearance || initialClearance.isNullOrBlank() || clearanceVal != initialClearance)
-                                        if (!url.isNullOrBlank() && !hasAutoFinished && hasFreshClearance && !isChallenge) {
+                                        val hasAnySessionCookie = merged.keys.any { k ->
+                                            val l = k.lowercase(Locale.US)
+                                            l == "cf_clearance" || l == "__cf_bm" || l == "_cfuvid" ||
+                                                l == "phpsessid" || l == "mac" || l == "token" || l.startsWith("cf_")
+                                        }
+                                        if (!url.isNullOrBlank() && !hasAutoFinished && !isChallenge && (hasFreshClearance || hasAnySessionCookie)) {
                                             hasAutoFinished = true
-                                            captureAndFinish(url, isManual = false)
+                                            statusText = if (isKurdish) "دانیشتن و کووکی بە خۆکاری قبوڵ کران!" else "Session accepted! Resuming..."
+                                            view?.postDelayed({
+                                                captureAndFinish(url, isManual = false)
+                                            }, 350L)
                                             return
                                         }
                                         statusText = if (isChallenge) {
@@ -526,15 +540,24 @@ fun SilentCloudflareAutoVerify(
         return mergedCookies
     }
 
-    fun tryFinishWithFreshClearance(currentUrl: String?): Boolean {
+    fun hasSessionCookies(merged: Map<String, String>): Boolean =
+        merged.keys.any { k ->
+            val l = k.lowercase(Locale.US)
+            l == "cf_clearance" || l == "__cf_bm" || l == "_cfuvid" ||
+                l == "phpsessid" || l == "mac" || l == "token" || l.startsWith("cf_")
+        }
+
+    fun tryFinishWithCookies(currentUrl: String?, allowAnySessionCookie: Boolean): Boolean {
         if (finished || !didInvalidate) return finished
         val wv = webViewRef ?: return false
         val cm = CookieManager.getInstance()
         val mergedCookies = readMergedCookies(currentUrl)
+        if (mergedCookies.isEmpty()) return false
         val clearanceVal = mergedCookies.entries.firstOrNull { it.key.equals("cf_clearance", true) }?.value
         val hasFreshClearance = !clearanceVal.isNullOrBlank() &&
             (!forceFreshClearance || oldClearance.isNullOrBlank() || clearanceVal != oldClearance)
-        if (!hasFreshClearance) return false
+        val hasUsableSession = allowAnySessionCookie && hasSessionCookies(mergedCookies)
+        if (!hasFreshClearance && !hasUsableSession) return false
 
         finished = true
         runCatching { cm.flush() }
@@ -547,21 +570,30 @@ fun SilentCloudflareAutoVerify(
         if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
             cookieJar.importCookieString(alternateStreamUrl, combined, ua)
         }
-        cookieJar.markCloudflareHost(targetUrl)
-        if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
-            cookieJar.markCloudflareHost(alternateStreamUrl)
+        if (hasFreshClearance || !clearanceVal.isNullOrBlank() || hasUsableSession) {
+            cookieJar.markCloudflareHost(targetUrl)
+            if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
+                cookieJar.markCloudflareHost(alternateStreamUrl)
+            }
         }
         onResult(true, false)
         return true
     }
+
+    var pageFinishedCleanly by remember(candidateUrls) { mutableStateOf(false) }
 
     fun advanceOrFail(reasonIsOriginError: Boolean) {
         if (finished) return
         if (!reasonIsOriginError && candidateIdx + 1 < candidateUrls.size) {
             val nextIdx = candidateIdx + 1
             candidateIdx = nextIdx
+            pageFinishedCleanly = false
             webViewRef?.loadUrl(candidateUrls[nextIdx])
         } else {
+            // Even on origin 520, if CookieManager already received valid session cookies, accept them automatically!
+            if (tryFinishWithCookies(webViewRef?.url ?: activeVerifyUrl, allowAnySessionCookie = true)) {
+                return
+            }
             finished = true
             onResult(false, sawInteractiveChallenge && !reasonIsOriginError)
         }
@@ -578,6 +610,15 @@ fun SilentCloudflareAutoVerify(
             }
         }
         didInvalidate = true
+
+        // Fast path: if valid session/Cloudflare cookies are already stored in Android CookieManager
+        // and we don't need to wipe them, accept them immediately without even reloading the page!
+        if (!forceFreshClearance && webViewRef != null) {
+            if (tryFinishWithCookies(activeVerifyUrl, allowAnySessionCookie = true)) {
+                return@LaunchedEffect
+            }
+        }
+
         webViewRef?.loadUrl(activeVerifyUrl)
 
         val startMs = System.currentTimeMillis()
@@ -585,12 +626,16 @@ fun SilentCloudflareAutoVerify(
         delay(1500L)
         while (!finished && System.currentTimeMillis() - startMs < timeoutMs) {
             val current = webViewRef?.url ?: activeVerifyUrl
-            if (tryFinishWithFreshClearance(current)) {
+            val allowAny = pageFinishedCleanly && !sawInteractiveChallenge
+            if (tryFinishWithCookies(current, allowAnySessionCookie = allowAny)) {
                 return@LaunchedEffect
             }
             delay(600L)
         }
         if (!finished) {
+            if (tryFinishWithCookies(webViewRef?.url ?: activeVerifyUrl, allowAnySessionCookie = !sawInteractiveChallenge)) {
+                return@LaunchedEffect
+            }
             finished = true
             onResult(false, sawInteractiveChallenge)
         }
@@ -679,7 +724,10 @@ fun SilentCloudflareAutoVerify(
                             if (isChallenge) {
                                 sawInteractiveChallenge = true
                             } else {
-                                tryFinishWithFreshClearance(url)
+                                pageFinishedCleanly = true
+                                view?.postDelayed({
+                                    tryFinishWithCookies(url, allowAnySessionCookie = true)
+                                }, 450L)
                             }
                         }
                     }
