@@ -120,7 +120,13 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         client: OkHttpClient = okHttpClient,
     ): String = withContext(Dispatchers.IO) {
         val jar = okHttpClient.cookieJar as? StalkerCookieJar
-        val verifiedUa = jar?.getVerifiedUserAgent(url)?.takeIf { jar.hasClearanceCookie(url) }
+        val effectiveUrl = if (url.startsWith("http://", true) && jar?.hasClearanceCookie(url) == true) {
+            PortalUrlHelper.toggleHttpScheme(url) ?: url
+        } else {
+            url
+        }
+        val hasClearanceOnUrl = jar?.getCookieMapFor(effectiveUrl)?.keys?.any { it.equals("cf_clearance", true) } == true
+        val verifiedUa = jar?.getVerifiedUserAgent(effectiveUrl)?.takeIf { hasClearanceOnUrl }
         val uaCandidates = buildList {
             if (!verifiedUa.isNullOrBlank()) add(verifiedUa)
             addAll(buildUserAgents(userAgent))
@@ -129,7 +135,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
         for (ua in uaCandidates) {
             try {
                 val req = Request.Builder()
-                    .url(url)
+                    .url(effectiveUrl)
                     .header("User-Agent", ua)
                     .header("Accept", "application/json, text/plain, */*")
                     .build()
@@ -142,7 +148,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     )
                     val bodyText = resp.body?.string().orEmpty().removePrefix("\uFEFF").trim()
                     val isCfBody = StalkerCookieJar.isCloudflareChallengeHtml(bodyText)
-                    if (isCfChallenge || isCfBody) jar?.markCloudflareHost(url)
+                    if (isCfChallenge || isCfBody) jar?.markCloudflareHost(effectiveUrl)
                     if (!resp.isSuccessful) {
                         val prefix = if (isCfChallenge || isCfBody) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
                         throw IOException(prefix)
@@ -154,7 +160,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 }
                 lastError = IllegalStateException(
                     if (StalkerCookieJar.isCloudflareChallengeHtml(text)) {
-                        jar?.markCloudflareHost(url)
+                        jar?.markCloudflareHost(effectiveUrl)
                         "Server blocked by Cloudflare protection"
                     } else if (text.isEmpty()) {
                         "Empty response from server"
@@ -171,11 +177,10 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             } catch (e: Throwable) {
                 lastError = e
                 val msg = e.message.orEmpty()
-                if (msg.startsWith("HTTP 429")) throw e
+                if (msg.startsWith("HTTP 429") || msg.startsWith("Cloudflare HTTP 403") || msg.startsWith("Cloudflare HTTP 503")) throw e
                 val retryable = msg.startsWith("HTTP 401") ||
                     msg.startsWith("HTTP 403") ||
-                    msg.startsWith("HTTP 406") ||
-                    msg.startsWith("Cloudflare HTTP 52")
+                    msg.startsWith("HTTP 406")
                 if (!retryable) {
                     throw e
                 }

@@ -72,6 +72,7 @@ data class PlaybackRequest(
     val headers: Map<String, String> = emptyMap(),
     val seriesEpisodeNumber: Int = 0,
     val refreshNonce: Int = 0,
+    val autoVerifyCloudflare: Boolean = false,
 )
 
 sealed class AppOverlayScreen {
@@ -566,15 +567,15 @@ class MainViewModel(
 
     fun refreshActivePlayerLink(
         request: PlaybackRequest,
-        onComplete: (Boolean) -> Unit = {},
+        onComplete: (Boolean, String?) -> Unit = { _, _ -> },
     ) {
         val portal = activePortal.value
         if (portal == null || portal.type != PortalType.STALKER || request.cmd.isBlank()) {
-            onComplete(false)
+            onComplete(false, null)
             return
         }
         viewModelScope.launch {
-            val freshUrl = runCatching {
+            val result = runCatching {
                 repository.resolvePlayableUrl(
                     portal,
                     StreamItemEntity(
@@ -592,18 +593,20 @@ class MainViewModel(
                     forceRefresh = true,
                     seriesEpisodeNumber = request.seriesEpisodeNumber,
                 )
-            }.getOrNull()
+            }
+            val freshUrl = result.getOrNull()
             if (!freshUrl.isNullOrBlank()) {
                 pushOrReplacePlayer(
                     request.copy(
                         streamUrl = freshUrl,
                         headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, freshUrl),
                         refreshNonce = request.refreshNonce + 1,
+                        autoVerifyCloudflare = false,
                     )
                 )
-                onComplete(true)
+                onComplete(true, null)
             } else {
-                onComplete(false)
+                onComplete(false, result.exceptionOrNull()?.message)
             }
         }
     }
@@ -899,12 +902,36 @@ class MainViewModel(
         val strings = stringsFor(preferences.value.language)
         viewModelScope.launch {
             _isResolvingStream.value = true
-            val resolvedUrl = runCatching {
+            val resolvedResult = runCatching {
                 repository.resolvePlayableUrl(portal, item, preferences.value.userAgent)
-            }.getOrElse { err ->
+            }
+            val resolvedUrl = resolvedResult.getOrElse { err ->
                 _isResolvingStream.value = false
-                val detail = err.message?.takeIf { it.isNotBlank() }
-                _messages.tryEmit(detail?.let { "${strings.streamResolveError}: $it" } ?: strings.streamResolveError)
+                val detail = err.message?.takeIf { it.isNotBlank() }.orEmpty()
+                val isCfChallenge = detail.contains("Cloudflare", ignoreCase = true) &&
+                    listOf("HTTP 520", "HTTP 521", "HTTP 522", "HTTP 523", "HTTP 524", "HTTP 525", "HTTP 526")
+                        .none { detail.contains(it, ignoreCase = true) }
+                if (isCfChallenge && !forceExternal && !preferences.value.preferExternalPlayer) {
+                    val fallbackUrl = item.streamUrl.ifBlank { portal?.serverUrl.orEmpty() }
+                    val req = PlaybackRequest(
+                        streamKey = "${item.contentType.name}_${item.id}",
+                        streamItemId = item.id,
+                        contentType = item.contentType,
+                        title = item.title,
+                        subtitle = item.categoryName,
+                        logoUrl = item.logoUrl,
+                        streamUrl = fallbackUrl,
+                        cmd = item.cmd,
+                        initialPositionMs = resumeMs,
+                        isLive = item.contentType == ContentType.LIVE,
+                        epgChannelId = item.epgChannelId,
+                        headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, fallbackUrl),
+                        autoVerifyCloudflare = true,
+                    )
+                    pushOrReplacePlayer(req)
+                    return@launch
+                }
+                _messages.tryEmit(detail.takeIf { it.isNotBlank() }?.let { "${strings.streamResolveError}: $it" } ?: strings.streamResolveError)
                 return@launch
             }
             _isResolvingStream.value = false
@@ -1017,7 +1044,7 @@ class MainViewModel(
             isLive = false,
             isCatchup = true,
             epgChannelId = channel.epgChannelId,
-            headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
+            headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, url),
         )
         pushOrReplacePlayer(req)
     }
@@ -1067,7 +1094,7 @@ class MainViewModel(
             cmd = entry.cmd,
             initialPositionMs = if (entry.contentType == ContentType.LIVE) 0L else entry.positionMs,
             isLive = entry.contentType == ContentType.LIVE,
-            headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent),
+            headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, entry.streamUrl),
         )
         if (portal != null && portal.type == PortalType.STALKER && entry.cmd.isNotBlank()) {
             viewModelScope.launch {

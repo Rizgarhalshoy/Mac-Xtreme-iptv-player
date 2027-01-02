@@ -73,10 +73,14 @@ fun CloudflareVerifyDialog(
     alternateStreamUrl: String? = null,
     cookieJar: StalkerCookieJar,
     isKurdish: Boolean,
+    forceFreshClearance: Boolean = true,
     onVerified: (cookieCount: Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var activeUrl by remember(initialUrl) { mutableStateOf(normalizeVerifyUrl(initialUrl)) }
+    val normalizedInitial = remember(initialUrl) {
+        normalizeVerifyUrl(initialUrl, upgradeHttpToHttps = cookieJar.isCloudflareHost(initialUrl))
+    }
+    var activeUrl by remember(normalizedInitial) { mutableStateOf(normalizedInitial) }
     var progress by remember { mutableIntStateOf(0) }
     var statusText by remember {
         mutableStateOf(
@@ -85,15 +89,42 @@ fun CloudflareVerifyDialog(
     }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var hasAutoFinished by remember(activeUrl) { mutableStateOf(false) }
-
-    val allowedBaseDomain = remember(initialUrl) {
-        initialUrl.toHttpUrlOrNull()?.host?.let(StalkerCookieJar::registrableDomain).orEmpty()
+    var triedAlternateScheme by remember(normalizedInitial) { mutableStateOf(false) }
+    var initialClearance by remember(normalizedInitial) {
+        mutableStateOf(
+            if (forceFreshClearance) {
+                cookieJar.getClearanceValue(initialUrl)
+                    ?: alternateStreamUrl?.let(cookieJar::getClearanceValue)
+            } else {
+                null
+            }
+        )
     }
 
-    fun captureAndFinish(targetUrl: String, isManual: Boolean): Boolean {
-        val wv = webViewRef ?: return false
+    LaunchedEffect(normalizedInitial, forceFreshClearance) {
+        if (forceFreshClearance) {
+            cookieJar.invalidateClearance(initialUrl)
+            if (!alternateStreamUrl.isNullOrBlank()) {
+                cookieJar.invalidateClearance(alternateStreamUrl)
+            }
+        }
+    }
+
+    val allowedBaseDomain = remember(initialUrl, alternateStreamUrl) {
+        (initialUrl.toHttpUrlOrNull()?.host ?: alternateStreamUrl?.toHttpUrlOrNull()?.host)
+            ?.let(StalkerCookieJar::registrableDomain)
+            .orEmpty()
+    }
+
+    fun readMergedCookies(targetUrl: String): LinkedHashMap<String, String> {
         val cookieManager = CookieManager.getInstance()
-        val urlsToRead = listOfNotNull(targetUrl, activeUrl, initialUrl, alternateStreamUrl).distinct()
+        val urlsToRead = buildList {
+            add(targetUrl)
+            add(activeUrl)
+            add(initialUrl)
+            if (!alternateStreamUrl.isNullOrBlank()) add(alternateStreamUrl)
+            if (allowedBaseDomain.isNotBlank()) add("https://$allowedBaseDomain/")
+        }.distinct()
         val mergedCookies = linkedMapOf<String, String>()
         for (u in urlsToRead) {
             val raw = runCatching { cookieManager.getCookie(u) }.getOrNull().orEmpty()
@@ -108,21 +139,34 @@ fun CloudflareVerifyDialog(
                 }
             }
         }
+        return mergedCookies
+    }
+
+    fun captureAndFinish(targetUrl: String, isManual: Boolean): Boolean {
+        val wv = webViewRef ?: return false
+        val cookieManager = CookieManager.getInstance()
+        val mergedCookies = readMergedCookies(targetUrl)
+        val clearanceVal = mergedCookies.entries.firstOrNull { it.key.equals("cf_clearance", true) }?.value
+        val hasFreshClearance = !clearanceVal.isNullOrBlank() &&
+            (!forceFreshClearance || initialClearance.isNullOrBlank() || clearanceVal != initialClearance)
         val combined = mergedCookies.entries.joinToString("; ") { (k, v) -> "$k=$v" }
-        val hasClearance = mergedCookies.keys.any { it.equals("cf_clearance", true) }
         val ua = runCatching { wv.settings.userAgentString }.getOrNull()
 
-        if (isManual || hasClearance) {
+        if (isManual || hasFreshClearance) {
             runCatching { cookieManager.flush() }
             var totalImported = 0
             if (combined.isNotBlank()) {
                 totalImported += cookieJar.importCookieString(activeUrl, combined, ua)
+                if (initialUrl != activeUrl) {
+                    cookieJar.importCookieString(initialUrl, combined, ua)
+                }
                 if (!alternateStreamUrl.isNullOrBlank() && alternateStreamUrl != activeUrl) {
                     cookieJar.importCookieString(alternateStreamUrl, combined, ua)
                 }
             }
-            if (hasClearance) {
+            if (hasFreshClearance || !clearanceVal.isNullOrBlank()) {
                 cookieJar.markCloudflareHost(activeUrl)
+                cookieJar.markCloudflareHost(initialUrl)
                 if (!alternateStreamUrl.isNullOrBlank()) {
                     cookieJar.markCloudflareHost(alternateStreamUrl)
                 }
@@ -133,18 +177,22 @@ fun CloudflareVerifyDialog(
         return false
     }
 
-    // Periodically detect cf_clearance completion automatically (handles Turnstile redirects without full reload)
+    // Periodically detect a FRESH cf_clearance cookie automatically (handles Turnstile JS redirects)
     LaunchedEffect(activeUrl, hasAutoFinished) {
+        delay(1200L)
         while (!hasAutoFinished) {
-            delay(1000L)
             val current = webViewRef?.url ?: activeUrl
-            val cookies = runCatching { CookieManager.getInstance().getCookie(current) }.getOrNull().orEmpty()
-            if (cookies.contains("cf_clearance=", ignoreCase = true)) {
+            val merged = readMergedCookies(current)
+            val clearanceVal = merged.entries.firstOrNull { it.key.equals("cf_clearance", true) }?.value
+            val isFresh = !clearanceVal.isNullOrBlank() &&
+                (!forceFreshClearance || initialClearance.isNullOrBlank() || clearanceVal != initialClearance)
+            if (isFresh) {
                 hasAutoFinished = true
                 statusText = if (isKurdish) "پشکنین سەرکەوتوو بوو! پەخش دەست پێ دەکات..." else "Verified! Resuming playback..."
                 captureAndFinish(current, isManual = false)
                 break
             }
+            delay(850L)
         }
     }
 
@@ -265,6 +313,23 @@ fun CloudflareVerifyDialog(
                                         return !allowed
                                     }
 
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: android.webkit.SslErrorHandler?,
+                                        error: android.net.http.SslError?,
+                                    ) {
+                                        handler?.cancel()
+                                        if (!triedAlternateScheme && activeUrl.startsWith("https://", true)) {
+                                            val httpFallback = com.example.data.remote.PortalUrlHelper.toggleHttpScheme(activeUrl)
+                                            if (!httpFallback.isNullOrBlank()) {
+                                                triedAlternateScheme = true
+                                                activeUrl = httpFallback
+                                                view?.tag = httpFallback
+                                                view?.loadUrl(httpFallback)
+                                            }
+                                        }
+                                    }
+
                                     override fun onReceivedHttpError(
                                         view: WebView?,
                                         request: WebResourceRequest?,
@@ -278,7 +343,7 @@ fun CloudflareVerifyDialog(
                                                 } else {
                                                     "Origin server returned HTTP $code (not a Cloudflare check)"
                                                 }
-                                            } else if (code >= 400) {
+                                            } else if (code >= 400 && code != 403 && code != 503) {
                                                 statusText = if (isKurdish) "هەڵەی HTTP $code" else "HTTP $code from server"
                                             }
                                         }
@@ -290,13 +355,11 @@ fun CloudflareVerifyDialog(
                                         val isChallenge = lowerTitle.contains("just a moment") ||
                                             lowerTitle.contains("checking your browser") ||
                                             lowerTitle.contains("attention required")
-                                        val rawCookies = if (!url.isNullOrBlank()) {
-                                            runCatching {
-                                                CookieManager.getInstance().getCookie(url)
-                                            }.getOrNull().orEmpty()
-                                        } else ""
-                                        val hasClearance = rawCookies.contains("cf_clearance=", true)
-                                        if (!url.isNullOrBlank() && !hasAutoFinished && hasClearance && !isChallenge) {
+                                        val merged = if (!url.isNullOrBlank()) readMergedCookies(url) else linkedMapOf()
+                                        val clearanceVal = merged.entries.firstOrNull { it.key.equals("cf_clearance", true) }?.value
+                                        val hasFreshClearance = !clearanceVal.isNullOrBlank() &&
+                                            (!forceFreshClearance || initialClearance.isNullOrBlank() || clearanceVal != initialClearance)
+                                        if (!url.isNullOrBlank() && !hasAutoFinished && hasFreshClearance && !isChallenge) {
                                             hasAutoFinished = true
                                             captureAndFinish(url, isManual = false)
                                             return
@@ -304,7 +367,7 @@ fun CloudflareVerifyDialog(
                                         statusText = if (isChallenge) {
                                             if (isKurdish) "تکایە پشکنینی سەر شاشە تەواو بکە"
                                             else "Complete the check above to continue"
-                                        } else if (title.isBlank() && !hasClearance) {
+                                        } else if (title.isBlank() && !hasFreshClearance) {
                                             if (isKurdish) "پەڕە بەتاڵ بوو — سێرڤەر پشکنینی Cloudflareی نەگەڕاندەوە"
                                             else "No Cloudflare challenge shown (origin returned empty page)"
                                         } else {
@@ -334,7 +397,9 @@ fun CloudflareVerifyDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val altVerifyUrl = alternateStreamUrl?.let(::normalizeVerifyUrl)
+                    val altVerifyUrl = alternateStreamUrl?.let {
+                        normalizeVerifyUrl(it, upgradeHttpToHttps = cookieJar.isCloudflareHost(it))
+                    }
                     if (!altVerifyUrl.isNullOrBlank() && altVerifyUrl != activeUrl) {
                         TextButton(
                             onClick = {
@@ -368,9 +433,12 @@ fun CloudflareVerifyDialog(
 }
 
 /**
- * Silent offscreen Chromium WebView check that attempts to refresh a host's standard browser
- * session cookies automatically (with a short timeout) before interrupting the user with a popup.
- * Falls back to onResult(false) if an interactive challenge (e.g. checkbox) is required.
+ * Silent offscreen Chromium WebView verifier that automatically obtains a FRESH Cloudflare
+ * cf_clearance cookie + matching browser User-Agent:
+ *  - Invalidates any expired/rejected cf_clearance first so it never returns a dead cookie.
+ *  - Falls back across alternateUrl (e.g. portal root -> stream URL) if the first URL 404s.
+ *  - Reports needsInteractive = true ONLY when a genuine Cloudflare JS/Turnstile challenge page
+ *    was actually detected (never on HTTP 520-526 origin server errors or empty pages).
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -378,21 +446,52 @@ fun SilentCloudflareAutoVerify(
     targetUrl: String,
     alternateStreamUrl: String? = null,
     cookieJar: StalkerCookieJar,
-    timeoutMs: Long = 8_500L,
-    onResult: (succeeded: Boolean) -> Unit,
+    timeoutMs: Long = 10_000L,
+    forceFreshClearance: Boolean = true,
+    onResult: (succeeded: Boolean, needsInteractive: Boolean) -> Unit,
 ) {
-    val verifyUrl = remember(targetUrl) { normalizeVerifyUrl(targetUrl) }
-    val allowedBaseDomain = remember(targetUrl) {
-        targetUrl.toHttpUrlOrNull()?.host?.let(StalkerCookieJar::registrableDomain).orEmpty()
+    val candidateUrls = remember(targetUrl, alternateStreamUrl) {
+        buildList {
+            add(normalizeVerifyUrl(targetUrl, upgradeHttpToHttps = true))
+            val origTarget = targetUrl.trim()
+            if (origTarget.startsWith("http://", true)) add(origTarget)
+            if (!alternateStreamUrl.isNullOrBlank()) {
+                val altHttps = normalizeVerifyUrl(alternateStreamUrl, upgradeHttpToHttps = true)
+                add(altHttps)
+                val altOrig = alternateStreamUrl.trim()
+                if (altOrig.startsWith("http://", true)) add(altOrig)
+            }
+        }.filter { it.isNotBlank() }.distinct().take(3)
     }
-    var webViewRef by remember(verifyUrl) { mutableStateOf<WebView?>(null) }
-    var finished by remember(verifyUrl) { mutableStateOf(false) }
+    var candidateIdx by remember(candidateUrls) { mutableIntStateOf(0) }
+    val activeVerifyUrl = candidateUrls.getOrElse(candidateIdx) { candidateUrls.first() }
+    val allowedBaseDomain = remember(targetUrl, alternateStreamUrl) {
+        (targetUrl.toHttpUrlOrNull()?.host ?: alternateStreamUrl?.toHttpUrlOrNull()?.host)
+            ?.let(StalkerCookieJar::registrableDomain)
+            .orEmpty()
+    }
+    var webViewRef by remember(candidateUrls) { mutableStateOf<WebView?>(null) }
+    var finished by remember(candidateUrls) { mutableStateOf(false) }
+    var sawInteractiveChallenge by remember(candidateUrls) { mutableStateOf(false) }
+    val oldClearance = remember(candidateUrls, forceFreshClearance) {
+        if (forceFreshClearance) {
+            cookieJar.getClearanceValue(targetUrl)
+                ?: alternateStreamUrl?.let(cookieJar::getClearanceValue)
+        } else {
+            null
+        }
+    }
+    var didInvalidate by remember(candidateUrls) { mutableStateOf(false) }
 
-    fun finishWithCookies(currentUrl: String?, requireClearance: Boolean): Boolean {
-        if (finished) return true
-        val wv = webViewRef ?: return false
+    fun readMergedCookies(currentUrl: String?): LinkedHashMap<String, String> {
         val cm = CookieManager.getInstance()
-        val urlsToRead = listOfNotNull(currentUrl, verifyUrl, targetUrl, alternateStreamUrl).distinct()
+        val urlsToRead = buildList {
+            if (!currentUrl.isNullOrBlank()) add(currentUrl)
+            addAll(candidateUrls)
+            add(targetUrl)
+            if (!alternateStreamUrl.isNullOrBlank()) add(alternateStreamUrl)
+            if (allowedBaseDomain.isNotBlank()) add("https://$allowedBaseDomain/")
+        }.distinct()
         val mergedCookies = linkedMapOf<String, String>()
         for (u in urlsToRead) {
             val raw = runCatching { cm.getCookie(u) }.getOrNull().orEmpty()
@@ -405,41 +504,75 @@ fun SilentCloudflareAutoVerify(
                 }
             }
         }
-        val hasClearance = mergedCookies.keys.any { it.equals("cf_clearance", true) }
-        if (requireClearance && !hasClearance) return false
+        return mergedCookies
+    }
+
+    fun tryFinishWithFreshClearance(currentUrl: String?): Boolean {
+        if (finished || !didInvalidate) return finished
+        val wv = webViewRef ?: return false
+        val cm = CookieManager.getInstance()
+        val mergedCookies = readMergedCookies(currentUrl)
+        val clearanceVal = mergedCookies.entries.firstOrNull { it.key.equals("cf_clearance", true) }?.value
+        val hasFreshClearance = !clearanceVal.isNullOrBlank() &&
+            (!forceFreshClearance || oldClearance.isNullOrBlank() || clearanceVal != oldClearance)
+        if (!hasFreshClearance) return false
 
         finished = true
         runCatching { cm.flush() }
         val combined = mergedCookies.entries.joinToString("; ") { (k, v) -> "$k=$v" }
         val ua = runCatching { wv.settings.userAgentString }.getOrNull()
-        if (combined.isNotBlank()) {
-            cookieJar.importCookieString(verifyUrl, combined, ua)
-            if (!alternateStreamUrl.isNullOrBlank() && alternateStreamUrl != verifyUrl) {
-                cookieJar.importCookieString(alternateStreamUrl, combined, ua)
-            }
-        } else if (!ua.isNullOrBlank()) {
-            cookieJar.setVerifiedUserAgent(verifyUrl, ua)
+        cookieJar.importCookieString(activeVerifyUrl, combined, ua)
+        cookieJar.importCookieString(targetUrl, combined, ua)
+        if (!alternateStreamUrl.isNullOrBlank()) {
+            cookieJar.importCookieString(alternateStreamUrl, combined, ua)
         }
-        onResult(true)
+        cookieJar.markCloudflareHost(targetUrl)
+        if (!alternateStreamUrl.isNullOrBlank()) {
+            cookieJar.markCloudflareHost(alternateStreamUrl)
+        }
+        onResult(true, false)
         return true
     }
 
-    LaunchedEffect(verifyUrl) {
-        val startMs = System.currentTimeMillis()
-        while (!finished && System.currentTimeMillis() - startMs < timeoutMs) {
-            delay(650L)
-            val current = webViewRef?.url ?: verifyUrl
-            if (finishWithCookies(current, requireClearance = true)) {
-                return@LaunchedEffect
-            }
-        }
-        if (!finished) {
+    fun advanceOrFail(reasonIsOriginError: Boolean) {
+        if (finished) return
+        if (!reasonIsOriginError && candidateIdx + 1 < candidateUrls.size) {
+            val nextIdx = candidateIdx + 1
+            candidateIdx = nextIdx
+            webViewRef?.loadUrl(candidateUrls[nextIdx])
+        } else {
             finished = true
-            onResult(false)
+            onResult(false, sawInteractiveChallenge && !reasonIsOriginError)
         }
     }
 
-    DisposableEffect(verifyUrl) {
+    LaunchedEffect(candidateUrls) {
+        if (forceFreshClearance) {
+            cookieJar.invalidateClearance(targetUrl)
+            if (!alternateStreamUrl.isNullOrBlank()) {
+                cookieJar.invalidateClearance(alternateStreamUrl)
+            }
+        }
+        didInvalidate = true
+        webViewRef?.loadUrl(activeVerifyUrl)
+
+        val startMs = System.currentTimeMillis()
+        // Wait at least 1.5s before polling so WebView actually hits the server & starts JS check
+        delay(1500L)
+        while (!finished && System.currentTimeMillis() - startMs < timeoutMs) {
+            val current = webViewRef?.url ?: activeVerifyUrl
+            if (tryFinishWithFreshClearance(current)) {
+                return@LaunchedEffect
+            }
+            delay(650L)
+        }
+        if (!finished) {
+            finished = true
+            onResult(false, sawInteractiveChallenge)
+        }
+    }
+
+    DisposableEffect(candidateUrls) {
         onDispose {
             runCatching {
                 webViewRef?.stopLoading()
@@ -485,15 +618,29 @@ fun SilentCloudflareAutoVerify(
                             return !allowed
                         }
 
+                        override fun onReceivedSslError(
+                            view: WebView?,
+                            handler: android.webkit.SslErrorHandler?,
+                            error: android.net.http.SslError?,
+                        ) {
+                            handler?.cancel()
+                            advanceOrFail(reasonIsOriginError = false)
+                        }
+
                         override fun onReceivedHttpError(
                             view: WebView?,
                             request: WebResourceRequest?,
                             errorResponse: android.webkit.WebResourceResponse?,
                         ) {
-                            // Origin 520-526 errors cannot be resolved by a browser check — fail fast!
-                            if (!finished && request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) in 520..526) {
-                                finished = true
-                                onResult(false)
+                            if (finished || request?.isForMainFrame != true) return
+                            val code = errorResponse?.statusCode ?: 0
+                            when {
+                                code in 520..526 -> advanceOrFail(reasonIsOriginError = true)
+                                code == 403 || code == 503 -> {
+                                    // Cloudflare challenge pages often return HTTP 403/503 with JS — let WebView run it!
+                                    sawInteractiveChallenge = true
+                                }
+                                code == 404 -> advanceOrFail(reasonIsOriginError = false)
                             }
                         }
 
@@ -503,12 +650,16 @@ fun SilentCloudflareAutoVerify(
                             val isChallenge = lowerTitle.contains("just a moment") ||
                                 lowerTitle.contains("checking your browser") ||
                                 lowerTitle.contains("attention required")
-                            if (!isChallenge) {
-                                finishWithCookies(url, requireClearance = true)
+                            if (isChallenge) {
+                                sawInteractiveChallenge = true
+                            } else {
+                                tryFinishWithFreshClearance(url)
                             }
                         }
                     }
-                    loadUrl(verifyUrl)
+                    if (didInvalidate) {
+                        loadUrl(activeVerifyUrl)
+                    }
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -516,10 +667,10 @@ fun SilentCloudflareAutoVerify(
     }
 }
 
-private fun normalizeVerifyUrl(raw: String): String {
+private fun normalizeVerifyUrl(raw: String, upgradeHttpToHttps: Boolean): String {
     val clean = raw.trim()
     val parsed = clean.toHttpUrlOrNull() ?: return clean
-    return if (parsed.scheme.equals("http", true) && (parsed.port == 80)) {
+    return if (upgradeHttpToHttps && parsed.scheme.equals("http", true) && parsed.port == 80) {
         parsed.newBuilder().scheme("https").port(443).build().toString()
     } else {
         clean

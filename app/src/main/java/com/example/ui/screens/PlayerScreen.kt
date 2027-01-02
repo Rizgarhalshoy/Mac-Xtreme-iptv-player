@@ -131,6 +131,7 @@ fun PlayerScreen(
     okHttpClient: OkHttpClient,
     localStreamProxy: LocalStreamProxy? = null,
     stalkerCookieJar: StalkerCookieJar? = null,
+    portalVerifyUrl: String? = null,
     bufferProfile: BufferProfile,
     defaultAspectRatio: AspectRatioMode,
     defaultEngineMode: PlayerEngineMode = PlayerEngineMode.AUTO,
@@ -145,7 +146,7 @@ fun PlayerScreen(
     onZapChannel: (delta: Int) -> Unit,
     onSelectChannel: (StreamItemEntity) -> Unit,
     onOpenExternalPlayer: (url: String, title: String) -> Unit,
-    onRefreshStreamLink: (((Boolean) -> Unit) -> Unit)? = null,
+    onRefreshStreamLink: (((Boolean, String?) -> Unit) -> Unit)? = null,
     onEngineModeChanged: (PlayerEngineMode) -> Unit = {},
     onDecoderModeChanged: (DecoderMode) -> Unit = {},
     onUseTextureViewChanged: (Boolean) -> Unit = {},
@@ -195,22 +196,40 @@ fun PlayerScreen(
     var behindLiveRetries by remember(request.streamUrl) { mutableIntStateOf(0) }
     var stalkerAutoRefreshCount by remember(request.streamItemId) { mutableIntStateOf(0) }
     var showCloudflareVerify by remember { mutableStateOf(false) }
-    var isRunningSilentCfVerify by remember(request.streamItemId) { mutableStateOf(false) }
-    var hasAttemptedSilentCfVerify by remember(request.streamItemId) { mutableStateOf(false) }
+    var isRunningSilentCfVerify by remember(request.streamItemId) {
+        mutableStateOf(request.autoVerifyCloudflare && stalkerCookieJar != null)
+    }
+    var hasAttemptedSilentCfVerify by remember(request.streamItemId) {
+        mutableStateOf(request.autoVerifyCloudflare && stalkerCookieJar != null)
+    }
+    var hasAutoOpenedCfDialog by remember(request.streamItemId) { mutableStateOf(false) }
     var pendingCfErrorText by remember(request.streamItemId) { mutableStateOf<String?>(null) }
+    var freshSessionHeaders by remember(request.streamUrl, request.refreshNonce) {
+        mutableStateOf(request.headers)
+    }
 
     val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
     val activeStreamUrl = currentAttempt.url
-    var bypassProxyForExo by remember(request.streamUrl, effectiveReloadKey) { mutableStateOf(false) }
+    // Key by streamItemId (NOT streamUrl/effectiveReloadKey) so 2nd token refresh keeps direct ExoPlayer fallback active
+    var bypassProxyForExo by remember(request.streamItemId) { mutableStateOf(false) }
     var detectedFormatOverride by remember(request.streamUrl, attemptIndex, effectiveReloadKey) {
         mutableStateOf<com.example.ui.player.StreamFormatHint?>(null)
     }
-    var exoPlayableUrl by remember(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, bypassProxyForExo) {
+    var exoPlayableUrl by remember(localStreamProxy, currentAttempt, freshSessionHeaders, effectiveReloadKey, bypassProxyForExo) {
         mutableStateOf<String?>(if (localStreamProxy == null || bypassProxyForExo) currentAttempt.url else null)
     }
-    LaunchedEffect(localStreamProxy, currentAttempt, request.headers, effectiveReloadKey, bypassProxyForExo) {
+    LaunchedEffect(localStreamProxy, currentAttempt, freshSessionHeaders, effectiveReloadKey, bypassProxyForExo, isRunningSilentCfVerify, showCloudflareVerify) {
+        if (isRunningSilentCfVerify || showCloudflareVerify) {
+            exoPlayableUrl = null
+            return@LaunchedEffect
+        }
         val proxy = localStreamProxy
-        val headers = StreamPlayerEngine.sanitizeHeaders(request.headers, currentAttempt.userAgent)
+        val mergedHeaders = if (stalkerCookieJar != null) {
+            stalkerCookieJar.applyFreshSessionToHeaders(currentAttempt.url, freshSessionHeaders)
+        } else {
+            freshSessionHeaders
+        }
+        val headers = StreamPlayerEngine.sanitizeHeaders(mergedHeaders, currentAttempt.userAgent)
         val isHttp = currentAttempt.url.startsWith("http://", true) ||
             currentAttempt.url.startsWith("https://", true)
         if (proxy == null || bypassProxyForExo || !isHttp) {
@@ -290,6 +309,24 @@ fun PlayerScreen(
             .any { msg.contains(it, ignoreCase = true) }
     }
 
+    fun isGenuineCloudflareMsg(msg: String): Boolean {
+        if (isOrigin52xError(msg)) return false
+        return msg.contains("Cloudflare check required", ignoreCase = true) ||
+            msg.contains("Cloudflare HTTP 403", ignoreCase = true) ||
+            msg.contains("Cloudflare HTTP 503", ignoreCase = true) ||
+            msg.contains("blocked by Cloudflare", ignoreCase = true)
+    }
+
+    fun startSilentCfVerify(errText: String) {
+        hasAttemptedSilentCfVerify = true
+        isRunningSilentCfVerify = true
+        pendingCfErrorText = errText
+        playbackError = null
+        isBuffering = true
+        hasRenderedVideoFrame = false
+        recoveryLabel = if (strings.back == "گەڕانەوە") "پشکنینی خۆکاری Cloudflare..." else "Auto-verifying Cloudflare..."
+    }
+
     fun handleEngineError(errorMessage: String) {
         val isProxied = !bypassProxyForExo
         val proxyErr = if (isProxied) localStreamProxy?.lastUpstreamError else null
@@ -340,18 +377,10 @@ fun PlayerScreen(
         // (NEVER on HTTP 520-526 origin server errors, which only return blank/error pages!)
         val isGenuineCloudflareChallenge = !isOrigin52xError(detailedMessage) && (
             (isProxied && localStreamProxy?.lastHitCloudflare == true) ||
-                detailedMessage.contains("Cloudflare check required", ignoreCase = true) ||
-                detailedMessage.contains("Cloudflare HTTP 403", ignoreCase = true) ||
-                detailedMessage.contains("Cloudflare HTTP 503", ignoreCase = true)
+                isGenuineCloudflareMsg(detailedMessage)
             )
         if (isGenuineCloudflareChallenge && stalkerCookieJar != null && !hasAttemptedSilentCfVerify && !isRunningSilentCfVerify) {
-            hasAttemptedSilentCfVerify = true
-            isRunningSilentCfVerify = true
-            pendingCfErrorText = detailedMessage
-            playbackError = null
-            isBuffering = true
-            hasRenderedVideoFrame = false
-            recoveryLabel = if (strings.back == "گەڕانەوە") "پشکنینی خۆکاری Cloudflare..." else "Auto-verifying Cloudflare..."
+            startSilentCfVerify(detailedMessage)
             return
         }
 
@@ -378,12 +407,17 @@ fun PlayerScreen(
             playbackError = null
             isBuffering = true
             hasRenderedVideoFrame = false
-            recoveryLabel = "Refreshing token..."
-            onRefreshStreamLink.invoke { succeeded ->
+            recoveryLabel = if (strings.back == "گەڕانەوە") "نوێکردنەوەی تۆکن..." else "Refreshing token..."
+            onRefreshStreamLink.invoke { succeeded, refreshErr ->
                 if (!succeeded) {
-                    isBuffering = false
-                    recoveryLabel = null
-                    playbackError = detailedMessage
+                    val errDetail = refreshErr.orEmpty()
+                    if (stalkerCookieJar != null && isGenuineCloudflareMsg(errDetail) && !hasAttemptedSilentCfVerify && !isRunningSilentCfVerify) {
+                        startSilentCfVerify(errDetail)
+                    } else {
+                        isBuffering = false
+                        recoveryLabel = null
+                        playbackError = errDetail.ifBlank { detailedMessage }
+                    }
                 }
             }
             return
@@ -427,12 +461,29 @@ fun PlayerScreen(
         playbackError = detailedMessage
     }
 
-    // Black-Screen Watchdog: if no video frame renders within 13s, auto-switch to SW decoder!
-    LaunchedEffect(request.streamUrl, activeDecoder, attemptIndex, effectiveReloadKey, hasRenderedVideoFrame) {
-        if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
-        delay(13_000L)
-        if (hasRenderedVideoFrame || playbackError != null) return@LaunchedEffect
-        if (!hasTriedSwFallback && activeDecoder != DecoderMode.SW) {
+    // Black-Screen Watchdog: if no video frame renders within 11s, first refresh Stalker token, then switch to SW decoder
+    LaunchedEffect(request.streamUrl, activeDecoder, attemptIndex, effectiveReloadKey, hasRenderedVideoFrame, isRunningSilentCfVerify, showCloudflareVerify) {
+        if (hasRenderedVideoFrame || playbackError != null || isRunningSilentCfVerify || showCloudflareVerify) return@LaunchedEffect
+        delay(11_000L)
+        if (hasRenderedVideoFrame || playbackError != null || isRunningSilentCfVerify || showCloudflareVerify) return@LaunchedEffect
+        if (isTokenizedStalkerStream() && stalkerAutoRefreshCount < 1 && onRefreshStreamLink != null) {
+            stalkerAutoRefreshCount++
+            localStreamProxy?.clearLastError()
+            recoveryLabel = if (strings.back == "گەڕانەوە") "نوێکردنەوەی تۆکن..." else "Refreshing token..."
+            isBuffering = true
+            onRefreshStreamLink.invoke { succeeded, refreshErr ->
+                if (!succeeded) {
+                    val errDetail = refreshErr.orEmpty()
+                    if (stalkerCookieJar != null && isGenuineCloudflareMsg(errDetail) && !hasAttemptedSilentCfVerify && !isRunningSilentCfVerify) {
+                        startSilentCfVerify(errDetail)
+                    } else if (!hasTriedSwFallback && activeDecoder != DecoderMode.SW) {
+                        hasTriedSwFallback = true
+                        recoveryLabel = "Black screen fix → SW"
+                        activeDecoder = DecoderMode.SW
+                    }
+                }
+            }
+        } else if (!hasTriedSwFallback && activeDecoder != DecoderMode.SW) {
             hasTriedSwFallback = true
             recoveryLabel = "Black screen fix → SW"
             isBuffering = true
@@ -580,7 +631,7 @@ fun PlayerScreen(
                 aspectRatioMode = aspectMode,
                 useTextureView = useTextureView,
                 attempt = proxiedAttempt,
-                baseHeaders = request.headers,
+                baseHeaders = freshSessionHeaders,
                 initialPositionMs = request.initialPositionMs,
                 isLive = request.isLive,
                 reloadKey = effectiveReloadKey,
@@ -722,18 +773,27 @@ fun PlayerScreen(
                                 hasTriedSwFallback = false
                                 stalkerAutoRefreshCount = 0
                                 hasAttemptedSilentCfVerify = false
+                                hasAutoOpenedCfDialog = false
                                 bypassProxyForExo = false
                                 attemptIndex = 0
                                 if (onRefreshStreamLink != null) {
                                     isBuffering = true
-                                    recoveryLabel = "Refreshing token..."
-                                    onRefreshStreamLink.invoke { succeeded ->
+                                    recoveryLabel = if (strings.back == "گەڕانەوە") "نوێکردنەوەی تۆکن..." else "Refreshing token..."
+                                    onRefreshStreamLink.invoke { succeeded, refreshErr ->
                                         if (!succeeded) {
-                                            recoveryLabel = null
-                                            reloadNonce++
+                                            val errDetail = refreshErr.orEmpty()
+                                            if (stalkerCookieJar != null && isGenuineCloudflareMsg(errDetail)) {
+                                                startSilentCfVerify(errDetail)
+                                            } else {
+                                                recoveryLabel = null
+                                                reloadNonce++
+                                            }
                                         }
                                     }
                                 } else {
+                                    if (stalkerCookieJar != null) {
+                                        freshSessionHeaders = stalkerCookieJar.applyFreshSessionToHeaders(activeStreamUrl, request.headers)
+                                    }
                                     isBuffering = true
                                     reloadNonce++
                                 }
@@ -1278,12 +1338,15 @@ fun PlayerScreen(
 
         if (isRunningSilentCfVerify && stalkerCookieJar != null) {
             val streamOrigin = PortalUrlHelper.extractOrigin(activeStreamUrl)
-            val portalVerifyUrl = if (!streamOrigin.isNullOrBlank()) "$streamOrigin/c/" else activeStreamUrl
+            val resolvedVerifyTarget = portalVerifyUrl?.takeIf { it.isNotBlank() }
+                ?: streamOrigin?.let { "$it/" }
+                ?: activeStreamUrl
             SilentCloudflareAutoVerify(
-                targetUrl = portalVerifyUrl,
+                targetUrl = resolvedVerifyTarget,
                 alternateStreamUrl = activeStreamUrl,
                 cookieJar = stalkerCookieJar,
-                onResult = { succeeded ->
+                forceFreshClearance = true,
+                onResult = { succeeded, needsInteractive ->
                     isRunningSilentCfVerify = false
                     if (succeeded) {
                         pendingCfErrorText = null
@@ -1294,15 +1357,19 @@ fun PlayerScreen(
                         stalkerAutoRefreshCount = 0
                         bypassProxyForExo = false
                         attemptIndex = 0
+                        freshSessionHeaders = stalkerCookieJar.applyFreshSessionToHeaders(activeStreamUrl, request.headers)
                         isBuffering = true
                         recoveryLabel = if (strings.back == "گەڕانەوە") "پەخش دەست پێ دەکات..." else "Verified • Playing..."
                         if (onRefreshStreamLink != null) {
-                            onRefreshStreamLink.invoke { ok ->
+                            onRefreshStreamLink.invoke { ok, _ ->
                                 if (!ok) reloadNonce++
                             }
                         } else {
                             reloadNonce++
                         }
+                    } else if (needsInteractive && !hasAutoOpenedCfDialog) {
+                        hasAutoOpenedCfDialog = true
+                        showCloudflareVerify = true
                     } else {
                         isBuffering = false
                         recoveryLabel = null
@@ -1314,12 +1381,15 @@ fun PlayerScreen(
 
         if (showCloudflareVerify && stalkerCookieJar != null) {
             val streamOrigin = PortalUrlHelper.extractOrigin(activeStreamUrl)
-            val portalVerifyUrl = if (!streamOrigin.isNullOrBlank()) "$streamOrigin/c/" else activeStreamUrl
+            val resolvedVerifyTarget = portalVerifyUrl?.takeIf { it.isNotBlank() }
+                ?: streamOrigin?.let { "$it/" }
+                ?: activeStreamUrl
             CloudflareVerifyDialog(
-                initialUrl = portalVerifyUrl,
+                initialUrl = resolvedVerifyTarget,
                 alternateStreamUrl = activeStreamUrl,
                 cookieJar = stalkerCookieJar,
                 isKurdish = strings.back == "گەڕانەوە",
+                forceFreshClearance = true,
                 onVerified = {
                     showCloudflareVerify = false
                     pendingCfErrorText = null
@@ -1330,10 +1400,11 @@ fun PlayerScreen(
                     stalkerAutoRefreshCount = 0
                     bypassProxyForExo = false
                     attemptIndex = 0
+                    freshSessionHeaders = stalkerCookieJar.applyFreshSessionToHeaders(activeStreamUrl, request.headers)
                     isBuffering = true
                     recoveryLabel = "Cloudflare verified"
                     if (onRefreshStreamLink != null) {
-                        onRefreshStreamLink.invoke { succeeded ->
+                        onRefreshStreamLink.invoke { succeeded, _ ->
                             if (!succeeded) {
                                 reloadNonce++
                             }
@@ -1342,7 +1413,14 @@ fun PlayerScreen(
                         reloadNonce++
                     }
                 },
-                onDismiss = { showCloudflareVerify = false },
+                onDismiss = {
+                    showCloudflareVerify = false
+                    isBuffering = false
+                    recoveryLabel = null
+                    if (playbackError == null) {
+                        playbackError = pendingCfErrorText ?: "Cloudflare check required — tap Verify Cloudflare"
+                    }
+                },
             )
         }
     }

@@ -47,7 +47,11 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
     )
 
     private sealed class UpstreamResult {
-        data class OkHttpResp(val response: okhttp3.Response, val finalUrl: String) : UpstreamResult()
+        data class OkHttpResp(
+            val response: okhttp3.Response,
+            val finalUrl: String,
+            val effectiveHeaders: Map<String, String> = emptyMap(),
+        ) : UpstreamResult()
         data class RawConn(val conn: HttpURLConnection, val stream: InputStream, val finalUrl: String) : UpstreamResult()
     }
 
@@ -311,7 +315,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                             acceptRanges = resp.header("Accept-Ranges"),
                             inputStream = resp.body?.byteStream(),
                             finalUrl = upstream.finalUrl,
-                            targetHeaders = target.headers,
+                            targetHeaders = upstream.effectiveHeaders.ifEmpty { target.headers },
                             method = method,
                             isLikelyVod = isLikelyVod,
                             out = out,
@@ -426,7 +430,21 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         val buffered = BufferedInputStream(inputStream, 32 * 1024)
         buffered.mark(2048)
         val sniffBytes = ByteArray(1024)
-        val sniffLen = runCatching { buffered.read(sniffBytes).coerceAtLeast(0) }.getOrDefault(0)
+        var sniffLen = 0
+        // Loop read so slow first TCP packets never misclassify HLS (#EXTM3U) or HTML as MPEG-TS
+        while (sniffLen < 512) {
+            val n = runCatching { buffered.read(sniffBytes, sniffLen, sniffBytes.size - sniffLen) }.getOrDefault(-1)
+            if (n <= 0) break
+            sniffLen += n
+            // Binary MPEG-TS sync byte 0x47 on byte 0 -> return immediately with zero latency
+            if ((sniffBytes[0].toInt() and 0xFF) == 0x47) break
+            if (sniffLen >= 12) {
+                val preview = String(sniffBytes, 0, sniffLen, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                if (preview.startsWith("#EXTM3U", true) || preview.startsWith("#EXT-X-", true)) break
+                if (sniffLen >= 8 && sniffBytes[4] == 'f'.code.toByte() && sniffBytes[5] == 't'.code.toByte()) break
+                if (sniffLen >= 4 && (sniffBytes[0].toInt() and 0xFF) == 0x1A && (sniffBytes[1].toInt() and 0xFF) == 0x45) break
+            }
+        }
         runCatching { buffered.reset() }
         val headText = String(sniffBytes, 0, sniffLen, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
         val headLower = headText.lowercase(Locale.US)
@@ -781,8 +799,6 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                         // Some Stalker/XUI origin servers behind Cloudflare throw HTTP 520 when extra cookies/headers
                         // are present on /play/live.php — try a clean VLC request next!
                         vlcClean?.let(::add)
-                        magStb?.let(::add)
-                        fullStb?.let(::add)
                     } else {
                         // Honor configured / IPTVSmartersPro User-Agent first for Xtream/M3U compatibility!
                         fullStb?.let(::add)
@@ -795,24 +811,21 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                             add(lavfClean)
                         }
                     }
-                    if (isKnownCfHost && isHttps && h2Browser != null && none { it.label == "h2_browser" }) {
+                    if (isKnownCfHost && isHttps && h2Browser != null && !isTokenizedStalkerUrl && none { it.label == "h2_browser" }) {
                         add(h2Browser)
                     }
-                }.distinctBy { it.label }.take(if (isPlaylistChild) 2 else 4).ifEmpty { baseProfiles.take(3) }
+                }.distinctBy { it.label }.take(if (isPlaylistChild || isTokenizedStalkerUrl) 2 else 4).ifEmpty { baseProfiles.take(2) }
             } else {
                 buildList {
                     if (isHttps && browserCfH2 != null) add(browserCfH2)
                     if (isTokenizedStalkerUrl) {
                         noAuthOrXua?.let(::add)
-                        vlcClean?.let(::add)
-                        fullStb?.let(::add)
-                        if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
                     } else {
                         if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
                         vlcClean?.let(::add)
                         fullStb?.let(::add)
                     }
-                }.distinctBy { it.label }.take(3).ifEmpty { baseProfiles.take(2) }
+                }.distinctBy { it.label }.take(if (isTokenizedStalkerUrl) 1 else 3).ifEmpty { baseProfiles.take(2) }
             }
         }
 
@@ -826,8 +839,11 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         var lastHttpUrl: String = startUrl
         var hitRateLimit = false
 
+        var lastHttpHeaders: Map<String, String> = emptyMap()
+        var hitCloudflareChallenge = false
+
         for ((urlIndex, candidateUrl) in candidateUrls.withIndex()) {
-            if (hitRateLimit) break
+            if (hitRateLimit || hitCloudflareChallenge) break
             val profilesToRun = buildProfilesForUrl(candidateUrl, isPrimaryUrl = (urlIndex == 0))
             for ((profileIdx, profile) in profilesToRun.withIndex()) {
                 try {
@@ -843,34 +859,51 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                         sendIdentityEncoding = profile.sendIdentityEncoding,
                         useSessionCookies = profile.useSessionCookies,
                     )
-                    if (StalkerCookieJar.isCloudflareChallengeResponse(
-                            code = resp.code,
-                            serverHeader = resp.header("Server"),
-                            cfRayHeader = resp.header("CF-RAY"),
-                            cfMitigatedHeader = resp.header("cf-mitigated"),
-                        )
-                    ) {
+                    val isCfHdr = StalkerCookieJar.isCloudflareChallengeResponse(
+                        code = resp.code,
+                        serverHeader = resp.header("Server"),
+                        cfRayHeader = resp.header("CF-RAY"),
+                        cfMitigatedHeader = resp.header("cf-mitigated"),
+                    )
+                    val isCfBody = if (!resp.isSuccessful && (resp.code == 403 || resp.code == 503)) {
+                        runCatching {
+                            StalkerCookieJar.isCloudflareChallengeHtml(resp.peekBody(2048).string())
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (isCfHdr || isCfBody) {
                         lastHitCloudflareRef = true
+                        hitCloudflareChallenge = true
                         cookieJarRef?.markCloudflareHost(finalUrl)
                     }
                     if (resp.isSuccessful) {
                         lastHttpResp?.close()
-                        return UpstreamResult.OkHttpResp(resp, finalUrl)
+                        return UpstreamResult.OkHttpResp(resp, finalUrl, profile.headers)
                     }
                     lastHttpResp?.close()
                     lastHttpResp = resp
                     lastHttpUrl = finalUrl
+                    lastHttpHeaders = profile.headers
+                    // Stop immediately on Cloudflare challenge so silent auto-verify runs instead of burning tokens!
+                    if (hitCloudflareChallenge) {
+                        return UpstreamResult.OkHttpResp(resp, finalUrl, profile.headers)
+                    }
                     // Stop immediately on 429 so we never worsen a Cloudflare/server rate limit
                     if (resp.code == 429) {
                         hitRateLimit = true
-                        return UpstreamResult.OkHttpResp(resp, finalUrl)
+                        return UpstreamResult.OkHttpResp(resp, finalUrl, profile.headers)
+                    }
+                    // Stop immediately on 401/404 for tokenized Stalker URLs so PlayerScreen refreshes the token cleanly!
+                    if (isTokenizedStalkerUrl && resp.code in setOf(401, 404)) {
+                        return UpstreamResult.OkHttpResp(resp, finalUrl, profile.headers)
                     }
                     if (resp.code !in retryableHttpCodes) {
-                        return UpstreamResult.OkHttpResp(resp, finalUrl)
+                        return UpstreamResult.OkHttpResp(resp, finalUrl, profile.headers)
                     }
                     // Gentle spacing before retry on 520-526 / 502 / 503 to avoid bot-burst triggers
                     if (resp.code in 502..526 && profileIdx < profilesToRun.lastIndex) {
-                        runCatching { Thread.sleep(300L) }
+                        runCatching { Thread.sleep(250L) }
                     }
                 } catch (e: Throwable) {
                     lastThrowable = e
@@ -886,8 +919,13 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 }
             }
 
-            // One final independent Java HttpURLConnection attempt on the primary URL only (skip on 429 & tokenized Stalker live URLs that need cookies)
-            if (urlIndex == 0 && !hitRateLimit && !isTokenizedStalkerUrl && lastHttpResp?.code !in setOf(404, 429)) {
+            // Do NOT retry the same single-use Stalker play_token on a second scheme if the origin already replied
+            if (isTokenizedStalkerUrl && lastHttpResp != null) {
+                break
+            }
+
+            // One final independent Java HttpURLConnection attempt on the primary URL only (skip on 429/CF & tokenized Stalker live URLs that need cookies)
+            if (urlIndex == 0 && !hitRateLimit && !hitCloudflareChallenge && !isTokenizedStalkerUrl && lastHttpResp?.code !in setOf(404, 429)) {
                 val rawAttempt = runCatching {
                     openRawHttpUrlConnection(
                         startUrl = candidateUrl,
@@ -916,7 +954,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         }
 
         if (lastHttpResp != null) {
-            return UpstreamResult.OkHttpResp(lastHttpResp, lastHttpUrl)
+            return UpstreamResult.OkHttpResp(lastHttpResp, lastHttpUrl, lastHttpHeaders)
         }
         throw (lastThrowable ?: IllegalStateException("Stream connection failed"))
     }
@@ -957,7 +995,8 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 if (crossHost && (k.equals("Authorization", true) || k.equals("X-User-Agent", true))) {
                     return@forEach
                 }
-                if (crossHost && !sameRegistrableDomain && dropCookieOnRedirect &&
+                // Never leak portal cookies/referer to an unrelated third-party CDN domain
+                if (crossHost && !sameRegistrableDomain &&
                     (k.equals("Cookie", true) || k.equals("Referer", true))
                 ) {
                     return@forEach
@@ -977,6 +1016,16 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             }
             // OkHttp skips CookieJar when a manual Cookie header is attached — merge jar cookies explicitly!
             if (useSessionCookies && (!crossHost || sameRegistrableDomain)) {
+                val hasActiveJarClearance = cookieJarRef?.hasClearanceCookie(currentUrl) == true
+                if (cookieJarRef != null && !hasActiveJarClearance) {
+                    // Never send a stale/invalidated cf_clearance copied from old request headers
+                    mergedCookies.keys.removeIf { it.equals("cf_clearance", true) }
+                }
+                cookieJarRef?.getCookieMapFor(currentUrl)?.forEach { (ck, cv) ->
+                    if (cv.isNotBlank()) mergedCookies[ck] = cv
+                }
+            } else if (crossHost && !sameRegistrableDomain && !dropCookieOnRedirect) {
+                // Attach only cookies belonging specifically to the target CDN host
                 cookieJarRef?.getCookieMapFor(currentUrl)?.forEach { (ck, cv) ->
                     if (cv.isNotBlank()) mergedCookies[ck] = cv
                 }

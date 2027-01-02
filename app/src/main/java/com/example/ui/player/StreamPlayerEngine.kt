@@ -268,23 +268,31 @@ object StreamPlayerEngine {
                 lowerAttempt.contains("play_token=") ||
                 lowerAttempt.contains("token=")
             )
-        val hasCfClearance = baseHeaders.entries.any {
+        val jar = okHttpClient.cookieJar as? com.example.data.remote.StalkerCookieJar
+        val effectiveBaseHeaders = if (!isLoopback && jar != null) {
+            jar.applyFreshSessionToHeaders(attempt.url, baseHeaders)
+        } else {
+            baseHeaders
+        }
+        val hasCfClearance = effectiveBaseHeaders.entries.any {
             it.key.equals("Cookie", true) && it.value.contains("cf_clearance=", true)
         }
+        val verifiedJarUa = if (!isLoopback && hasCfClearance) jar?.getVerifiedUserAgent(attempt.url) else null
+        val effectiveAttemptUa = verifiedJarUa?.takeIf { it.isNotBlank() } ?: attempt.userAgent
         val headers = when {
             isLoopback -> mapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*")
-            isPlayPhpDirect && hasCfClearance -> sanitizeHeaders(baseHeaders, attempt.userAgent)
-            isPlayPhpDirect -> linkedMapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*").apply {
-                baseHeaders.entries.firstOrNull { it.key.equals("Cookie", true) && it.value.isNotBlank() }?.let {
+            isPlayPhpDirect && hasCfClearance -> sanitizeHeaders(effectiveBaseHeaders, effectiveAttemptUa)
+            isPlayPhpDirect -> linkedMapOf("User-Agent" to effectiveAttemptUa, "Accept" to "*/*").apply {
+                effectiveBaseHeaders.entries.firstOrNull { it.key.equals("Cookie", true) && it.value.isNotBlank() }?.let {
                     put("Cookie", it.value)
                 }
-                baseHeaders.entries.firstOrNull { it.key.equals("Referer", true) && it.value.isNotBlank() }?.let {
+                effectiveBaseHeaders.entries.firstOrNull { it.key.equals("Referer", true) && it.value.isNotBlank() }?.let {
                     put("Referer", it.value)
                 }
             }
-            else -> sanitizeHeaders(baseHeaders, attempt.userAgent)
+            else -> sanitizeHeaders(effectiveBaseHeaders, effectiveAttemptUa)
         }
-        val resolvedUa = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: attempt.userAgent
+        val resolvedUa = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: effectiveAttemptUa
 
         val useKeepAlivePool = !isLoopback && (
             hasCfClearance ||
@@ -329,7 +337,20 @@ object StreamPlayerEngine {
             )
             .setTsExtractorTimestampSearchBytes(TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES * 10)
 
-        val errorPolicy = DefaultLoadErrorHandlingPolicy(4)
+        // Fail fast on loopback proxy errors, Cloudflare 403/503, expired tokens (401/404), 429, and origin 520-526
+        // so PlayerScreen immediately triggers auto-verification / Stalker token refresh instead of stalling on black screen!
+        val errorPolicy = object : DefaultLoadErrorHandlingPolicy(if (isLoopback) 0 else 2) {
+            override fun getRetryDelayMsFor(loadErrorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val ex = loadErrorInfo.exception
+                if (ex is HttpDataSource.InvalidResponseCodeException) {
+                    if (ex.responseCode in setOf(400, 401, 403, 404, 429, 456, 458, 502, 503, 520, 521, 522, 523, 524, 525, 526)) {
+                        return C.TIME_UNSET
+                    }
+                }
+                if (isLoopback) return C.TIME_UNSET
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
 
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(Uri.parse(attempt.url))

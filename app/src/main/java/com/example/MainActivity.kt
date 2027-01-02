@@ -498,6 +498,7 @@ fun KurdStbApp(
                             okHttpClient = okHttpClient,
                             localStreamProxy = localStreamProxy,
                             stalkerCookieJar = stalkerCookieJar,
+                            portalVerifyUrl = activePortal?.serverUrl,
                             bufferProfile = preferences.bufferProfile,
                             defaultAspectRatio = preferences.aspectRatioMode,
                             defaultEngineMode = preferences.playerEngineMode,

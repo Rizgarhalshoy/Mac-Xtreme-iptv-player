@@ -27,6 +27,7 @@ class StalkerCookieJar : CookieJar {
     private val verifiedTimestamps = ConcurrentHashMap<String, Long>()
     private val cloudflareHosts = ConcurrentHashMap<String, Boolean>()
     private val cookieManagerSyncTimestamps = ConcurrentHashMap<String, Long>()
+    private val clearanceInvalidatedAt = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var prefs: SharedPreferences? = null
@@ -55,8 +56,15 @@ class StalkerCookieJar : CookieJar {
             }
             if (cookie.expiresAt < now || cookie.value.isEmpty() || cookie.value.equals("deleted", true)) {
                 if (hostMap.remove(cookie.name) != null) changed = true
+                if (lowerName == "cf_clearance") {
+                    store[baseDomain]?.remove(cookie.name)
+                }
             } else {
                 hostMap[cookie.name] = cookie
+                if (lowerName == "cf_clearance") {
+                    clearanceInvalidatedAt.remove(hostKey)
+                    clearanceInvalidatedAt.remove(baseDomain)
+                }
                 if (isCloudflareCookieName(lowerName) || lowerName == "phpsessid") {
                     val baseMap = store.getOrPut(baseDomain) { ConcurrentHashMap() }
                     baseMap[cookie.name] = cookie
@@ -103,7 +111,9 @@ class StalkerCookieJar : CookieJar {
         if (pairs.isEmpty()) return 0
 
         var imported = 0
-        val expiresAt = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
+        // Cloudflare cf_clearance typically expires sooner than 24h; track fresh TTL safely
+        val defaultExpiresAt = System.currentTimeMillis() + 6L * 60L * 60L * 1000L
+        val cfExpiresAt = System.currentTimeMillis() + 2L * 60L * 60L * 1000L
         val hostMap = store.getOrPut(hostKey) { ConcurrentHashMap() }
         val baseMap = if (baseDomain != hostKey) store.getOrPut(baseDomain) { ConcurrentHashMap() } else hostMap
 
@@ -113,13 +123,14 @@ class StalkerCookieJar : CookieJar {
             val value = pair.substring(idx + 1).trim()
             if (name.isEmpty() || value.isEmpty()) continue
             val isCfCookie = isCloudflareCookieName(name)
+            val isClearance = name.equals("cf_clearance", true)
             val cookie = runCatching {
                 Cookie.Builder()
                     .name(name)
                     .value(value)
                     .domain(if (isCfCookie || name.equals("PHPSESSID", true)) baseDomain else hostKey)
                     .path("/")
-                    .expiresAt(expiresAt)
+                    .expiresAt(if (isClearance) cfExpiresAt else defaultExpiresAt)
                     .apply { if (isCfCookie && httpUrl.isHttps) secure() }
                     .build()
             }.getOrNull() ?: continue
@@ -131,6 +142,10 @@ class StalkerCookieJar : CookieJar {
             if (isCfCookie) {
                 cloudflareHosts[hostKey] = true
                 cloudflareHosts[baseDomain] = true
+            }
+            if (isClearance) {
+                clearanceInvalidatedAt.remove(hostKey)
+                clearanceInvalidatedAt.remove(baseDomain)
             }
             imported++
         }
@@ -151,33 +166,43 @@ class StalkerCookieJar : CookieJar {
 
     /**
      * Lightly checks Android WebView's persistent CookieManager so cookies verified previously
-     * or in another session are reused automatically without prompting again.
+     * or on a sibling subdomain of the same registrable domain are reused automatically.
      */
     private fun syncFromAndroidCookieManager(rawUrl: String) {
         val httpUrl = rawUrl.toHttpUrlOrNull() ?: return
         val hostKey = httpUrl.host.lowercase(Locale.US)
+        val baseDomain = registrableDomain(hostKey)
         val now = System.currentTimeMillis()
+        // Avoid re-importing a dead cf_clearance cookie right after we invalidated it
+        val invalidatedTs = maxOf(
+            clearanceInvalidatedAt[hostKey] ?: 0L,
+            clearanceInvalidatedAt[baseDomain] ?: 0L,
+        )
+        if (now - invalidatedTs < 15_000L) return
+
         val lastSync = cookieManagerSyncTimestamps[hostKey] ?: 0L
         if (now - lastSync < 5_000L) return
         cookieManagerSyncTimestamps[hostKey] = now
 
+        val urlsToCheck = buildList {
+            add(rawUrl)
+            if (!httpUrl.isHttps) add("https://$hostKey/")
+            if (baseDomain != hostKey) {
+                add("https://$baseDomain/")
+            }
+        }.distinct()
+
         val rawCookies = runCatching {
             val cm = CookieManager.getInstance()
-            val direct = cm.getCookie(rawUrl).orEmpty()
-            val httpsOrigin = "https://$hostKey/"
-            val httpsCookies = if (!httpUrl.isHttps) runCatching { cm.getCookie(httpsOrigin) }.getOrNull().orEmpty() else ""
-            when {
-                direct.isBlank() -> httpsCookies
-                httpsCookies.isBlank() -> direct
-                else -> "$direct; $httpsCookies"
-            }
+            urlsToCheck.mapNotNull { u ->
+                runCatching { cm.getCookie(u) }.getOrNull()?.takeIf { it.isNotBlank() }
+            }.joinToString("; ")
         }.getOrNull().orEmpty()
 
         if (rawCookies.isBlank()) return
-        val baseDomain = registrableDomain(hostKey)
         val hostMap = store.getOrPut(hostKey) { ConcurrentHashMap() }
         val baseMap = if (baseDomain != hostKey) store.getOrPut(baseDomain) { ConcurrentHashMap() } else hostMap
-        val expiresAt = now + 12L * 60L * 60L * 1000L
+        val expiresAt = now + 2L * 60L * 60L * 1000L
         var imported = false
 
         rawCookies.split(';').forEach { pair ->
@@ -187,7 +212,7 @@ class StalkerCookieJar : CookieJar {
             val value = pair.substring(idx + 1).trim()
             if (name.isEmpty() || value.isEmpty()) return@forEach
             val isCfCookie = isCloudflareCookieName(name)
-            // Keep existing fresh cookie unless missing or cf_clearance changed
+            // Keep existing fresh cookie unless missing or value changed
             val existing = hostMap[name]
             if (existing != null && existing.value == value && existing.expiresAt > now) return@forEach
             val cookie = runCatching {
@@ -197,6 +222,7 @@ class StalkerCookieJar : CookieJar {
                     .domain(if (isCfCookie || name.equals("PHPSESSID", true)) baseDomain else hostKey)
                     .path("/")
                     .expiresAt(expiresAt)
+                    .apply { if (isCfCookie && (httpUrl.isHttps || existing?.secure == true)) secure() }
                     .build()
             }.getOrNull() ?: return@forEach
             hostMap[name] = cookie
@@ -219,6 +245,45 @@ class StalkerCookieJar : CookieJar {
         return loadForRequest(httpUrl).associate { it.name to it.value }
     }
 
+    /**
+     * Merges fresh cookies and matching verified WebView User-Agent from this jar into an
+     * existing header map. If upgrading http -> https for a Cloudflare host, reads cookies
+     * using the https URL so Secure cf_clearance cookies are included consistently.
+     */
+    fun applyFreshSessionToHeaders(rawUrl: String, baseHeaders: Map<String, String>): Map<String, String> {
+        val httpUrl = rawUrl.toHttpUrlOrNull() ?: return baseHeaders
+        val out = linkedMapOf<String, String>()
+        val mergedCookies = linkedMapOf<String, String>()
+        baseHeaders.forEach { (k, v) ->
+            if (v.isBlank() || k.equals("Connection", true)) return@forEach
+            if (k.equals("Cookie", true)) {
+                v.split(';').forEach { part ->
+                    val idx = part.indexOf('=')
+                    if (idx > 0) {
+                        val ck = part.substring(0, idx).trim()
+                        val cv = part.substring(idx + 1).trim()
+                        if (ck.isNotEmpty() && cv.isNotEmpty()) mergedCookies[ck] = cv
+                    }
+                }
+            } else {
+                out[k] = v
+            }
+        }
+        val jarCookies = getCookieMapFor(rawUrl)
+        jarCookies.forEach { (ck, cv) ->
+            if (cv.isNotBlank()) mergedCookies[ck] = cv
+        }
+        if (mergedCookies.isNotEmpty()) {
+            out["Cookie"] = mergedCookies.entries.joinToString("; ") { (ck, cv) -> "$ck=$cv" }
+        }
+        if (hasClearanceCookie(rawUrl) && mergedCookies.keys.any { it.equals("cf_clearance", true) }) {
+            getVerifiedUserAgent(rawUrl)?.let { ua ->
+                out["User-Agent"] = ua
+            }
+        }
+        return out
+    }
+
     fun setVerifiedUserAgent(rawUrl: String, userAgent: String) {
         val host = rawUrl.toHttpUrlOrNull()?.host?.lowercase(Locale.US) ?: return
         val cleanUa = userAgent.trim()
@@ -238,19 +303,59 @@ class StalkerCookieJar : CookieJar {
         return verifiedUserAgents[host] ?: verifiedUserAgents[baseDomain]
     }
 
-    fun hasClearanceCookie(rawUrl: String): Boolean {
-        val httpUrl = rawUrl.toHttpUrlOrNull() ?: return false
+    fun getClearanceValue(rawUrl: String): String? {
+        val httpUrl = rawUrl.toHttpUrlOrNull() ?: return null
         syncFromAndroidCookieManager(rawUrl)
         val host = httpUrl.host.lowercase(Locale.US)
         val baseDomain = registrableDomain(host)
         val now = System.currentTimeMillis()
-        return listOf(host, baseDomain).any { key ->
-            val map = store[key] ?: return@any false
-            map.values.any { cookie ->
-                cookie.expiresAt >= now &&
-                    cookie.name.equals("cf_clearance", true)
+        for (key in listOf(host, baseDomain)) {
+            val map = store[key] ?: continue
+            val found = map.values.firstOrNull { cookie ->
+                cookie.expiresAt >= now && cookie.name.equals("cf_clearance", true)
             }
+            if (found != null) return found.value
         }
+        return null
+    }
+
+    fun hasClearanceCookie(rawUrl: String): Boolean = !getClearanceValue(rawUrl).isNullOrBlank()
+
+    /**
+     * Evicts a stale/rejected cf_clearance cookie for the host and registrable domain
+     * (in both OkHttp jar and Android WebView CookieManager) so auto-verification obtains
+     * a brand-new token instead of immediately re-using the expired one.
+     */
+    fun invalidateClearance(rawUrl: String) {
+        val httpUrl = rawUrl.toHttpUrlOrNull() ?: return
+        val host = httpUrl.host.lowercase(Locale.US)
+        val baseDomain = registrableDomain(host)
+        val now = System.currentTimeMillis()
+        clearanceInvalidatedAt[host] = now
+        clearanceInvalidatedAt[baseDomain] = now
+        cookieManagerSyncTimestamps.remove(host)
+        cookieManagerSyncTimestamps.remove(baseDomain)
+        listOf(host, baseDomain).forEach { key ->
+            val map = store[key]
+            map?.keys?.toList()?.forEach { name ->
+                if (name.equals("cf_clearance", true)) {
+                    map.remove(name)
+                }
+            }
+            verifiedTimestamps.remove(key)
+        }
+        runCatching {
+            val cm = CookieManager.getInstance()
+            val origins = listOf("https://$host", "http://$host", "https://$baseDomain", "http://$baseDomain").distinct()
+            for (origin in origins) {
+                cm.setCookie(origin, "cf_clearance=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+                cm.setCookie(origin, "cf_clearance=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; Domain=.$baseDomain")
+                cm.setCookie(origin, "cf_clearance=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; Secure")
+                cm.setCookie(origin, "cf_clearance=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; Domain=.$baseDomain; Secure")
+            }
+            cm.flush()
+        }
+        persistToPrefs()
     }
 
     fun hasRecentVerification(rawUrl: String): Boolean {
@@ -281,11 +386,13 @@ class StalkerCookieJar : CookieJar {
         verifiedUserAgents.remove(host)
         verifiedTimestamps.remove(host)
         cloudflareHosts.remove(host)
+        clearanceInvalidatedAt.remove(host)
         if (baseDomain != host) {
             store.remove(baseDomain)
             verifiedUserAgents.remove(baseDomain)
             verifiedTimestamps.remove(baseDomain)
             cloudflareHosts.remove(baseDomain)
+            clearanceInvalidatedAt.remove(baseDomain)
         }
         persistToPrefs()
     }

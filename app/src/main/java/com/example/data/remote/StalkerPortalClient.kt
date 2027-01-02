@@ -103,28 +103,45 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
         val jar = okHttpClient.cookieJar as? StalkerCookieJar
         val targetUrl = streamUrl.ifBlank { baseUrl }
+        val httpsTargetUrl = if (targetUrl.startsWith("http://", true)) {
+            PortalUrlHelper.toggleHttpScheme(targetUrl) ?: targetUrl
+        } else {
+            targetUrl
+        }
+        val targetCookies = jar?.getCookieMapFor(targetUrl).orEmpty()
+        val httpsCookies = if (httpsTargetUrl != targetUrl) jar?.getCookieMapFor(httpsTargetUrl).orEmpty() else targetCookies
+        val hasClearanceForUrl = targetCookies.keys.any { it.equals("cf_clearance", true) }
+        val hasClearanceForHttps = httpsCookies.keys.any { it.equals("cf_clearance", true) }
         val verifiedUa = jar?.getVerifiedUserAgent(targetUrl)
-        val hasCfClearance = jar?.hasClearanceCookie(targetUrl) == true
+        val useVerifiedUa = (hasClearanceForUrl || (hasClearanceForHttps && jar?.isCloudflareHost(targetUrl) == true)) &&
+            !verifiedUa.isNullOrBlank()
         if (isPlayPhpOrTokenized) {
             return linkedMapOf(
-                "User-Agent" to (verifiedUa?.takeIf { hasCfClearance || jar?.hasRecentVerification(targetUrl) == true }
-                    ?: "VLC/3.0.20 LibVLC/3.0.20"),
+                "User-Agent" to (if (useVerifiedUa) verifiedUa!! else "VLC/3.0.20 LibVLC/3.0.20"),
                 "Accept" to "*/*",
-                "Cookie" to buildCookieHeader(portal, encodeMac = true, targetUrl = targetUrl),
+                "Cookie" to buildCookieHeader(
+                    portal,
+                    encodeMac = true,
+                    targetUrl = if (hasClearanceForHttps && !hasClearanceForUrl) httpsTargetUrl else targetUrl,
+                ),
             ).apply {
-                if (hasCfClearance && !origin.isNullOrBlank()) {
-                    put("Referer", "$origin/c/")
+                if (useVerifiedUa && !origin.isNullOrBlank()) {
+                    val safeOrigin = if (hasClearanceForHttps && origin.startsWith("http://", true)) {
+                        PortalUrlHelper.toggleHttpScheme(origin) ?: origin
+                    } else origin
+                    put("Referer", "$safeOrigin/c/")
                     put("Accept-Language", "en-US,en;q=0.9")
                 }
             }
         }
-        val ua = verifiedUa?.takeIf { hasCfClearance } ?: userAgent.ifBlank {
+        val ua = if (useVerifiedUa) verifiedUa!! else userAgent.ifBlank {
             "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
         }
+        val cookieLookupUrl = if (hasClearanceForHttps && !hasClearanceForUrl) httpsTargetUrl else baseUrl
         val headers = linkedMapOf(
             "User-Agent" to ua,
             "X-User-Agent" to "Model: MAG254; Link: WiFi",
-            "Cookie" to buildCookieHeader(portal, encodeMac = true, targetUrl = baseUrl),
+            "Cookie" to buildCookieHeader(portal, encodeMac = true, targetUrl = cookieLookupUrl),
             "Accept" to "*/*",
         )
         if (!origin.isNullOrBlank()) {
@@ -183,10 +200,20 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
     ): String = withContext(Dispatchers.IO) {
         val sep = if (endpoint.contains('?')) '&' else '?'
         val flag = if (includeJsFlag && !query.contains("JsHttpRequest")) "&JsHttpRequest=1-xml" else ""
-        val url = "$endpoint$sep$query$flag"
-        val origin = PortalUrlHelper.extractOrigin(endpoint)
+        val rawUrl = "$endpoint$sep$query$flag"
         val jar = okHttpClient.cookieJar as? StalkerCookieJar
-        val verifiedUa = jar?.getVerifiedUserAgent(url)?.takeIf { jar.hasClearanceCookie(url) }
+        // When a host has a Secure cf_clearance cookie, upgrade http -> https (port 80->443) so OkHttp sends it!
+        val upgradedUrl = if (rawUrl.startsWith("http://", true) &&
+            jar?.hasClearanceCookie(rawUrl) == true
+        ) {
+            PortalUrlHelper.toggleHttpScheme(rawUrl) ?: rawUrl
+        } else {
+            rawUrl
+        }
+        val url = upgradedUrl
+        val origin = PortalUrlHelper.extractOrigin(url) ?: PortalUrlHelper.extractOrigin(endpoint)
+        val hasRealClearanceOnUrl = jar?.getCookieMapFor(url)?.keys?.any { it.equals("cf_clearance", true) } == true
+        val verifiedUa = jar?.getVerifiedUserAgent(url)?.takeIf { hasRealClearanceOnUrl }
         val ua = verifiedUa ?: userAgent.ifBlank {
             "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
         }
@@ -262,9 +289,20 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
      */
     suspend fun handshake(portal: PortalEntity, userAgent: String): Pair<String, String> {
         val cachedEndpoint = endpointCache[portal.id]
+        val normalizedServer = PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
+        val toggledServer = PortalUrlHelper.toggleHttpScheme(normalizedServer)
+        val jar = okHttpClient.cookieJar as? StalkerCookieJar
+        val preferHttps = jar?.hasClearanceCookie(normalizedServer) == true &&
+            normalizedServer.startsWith("http://", true) &&
+            toggledServer?.startsWith("https://", true) == true
         val baseUrls = buildList {
-            add(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
-            PortalUrlHelper.toggleHttpScheme(portal.serverUrl)?.let { add(it) }
+            if (preferHttps && toggledServer != null) {
+                add(toggledServer)
+                add(normalizedServer)
+            } else {
+                add(normalizedServer)
+                toggledServer?.let { add(it) }
+            }
         }.filter { it.isNotBlank() }.distinct()
 
         var lastError: Throwable? = null
@@ -325,8 +363,17 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                         moveToNextEndpoint = true
                     } catch (e: Throwable) {
                         lastError = e
+                        val msg = e.message.orEmpty()
+                        // Fail immediately on genuine Cloudflare challenge or HTTP 429 so auto-verify runs instead of spamming endpoints!
+                        if (msg.startsWith("Cloudflare HTTP 403", true) ||
+                            msg.startsWith("Cloudflare HTTP 503", true) ||
+                            msg.startsWith("HTTP 429", true) ||
+                            msg.contains("blocked by Cloudflare", true)
+                        ) {
+                            throw e
+                        }
                         // If 404, no need to retry other flags on the exact same path
-                        if (e.message?.startsWith("HTTP 404") == true) {
+                        if (msg.startsWith("HTTP 404")) {
                             moveToNextEndpoint = true
                         }
                     }
@@ -1231,12 +1278,15 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             }
         }
 
+        var cloudflareError: Throwable? = null
         suspend fun attemptWithPair(endpoint: String, token: String): String? {
             ensureProfileInitialized(endpoint, portal, token, userAgent)
             val epOrigin = PortalUrlHelper.extractOrigin(endpoint) ?: origin
             for (useJsFlag in listOf(true, false)) {
                 for (query in queryVariants) {
                     var hitRateLimit = false
+                    var hitAuthExpired = false
+                    var hitCloudflare = false
                     val url = runCatching {
                         val body = executeRaw(
                             endpoint = endpoint,
@@ -1246,6 +1296,14 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                             userAgent = userAgent,
                             includeJsFlag = useJsFlag,
                         )
+                        val lowerBody = body.lowercase(Locale.US)
+                        if (StalkerCookieJar.isCloudflareChallengeHtml(body)) {
+                            throw IOException("Cloudflare check required on portal")
+                        }
+                        if (lowerBody.contains("authorization failed") || lowerBody.contains("access denied")) {
+                            hitAuthExpired = true
+                            return@runCatching null
+                        }
                         val parsed = parseJsonSafely(body)
                         val jsObj = parsed.optJSONObject("js")
                         val rawResult = when {
@@ -1259,12 +1317,22 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                         val cleaned = PortalUrlHelper.cleanStalkerCmdUrl(rawResult, epOrigin)
                         if (isPlayableScheme(cleaned)) cleaned else null
                     }.onFailure { err ->
-                        if (err.message?.startsWith("HTTP 429") == true) {
+                        val msg = err.message.orEmpty()
+                        if (msg.startsWith("HTTP 429", true)) {
                             hitRateLimit = true
+                        } else if (msg.startsWith("HTTP 401", true)) {
+                            hitAuthExpired = true
+                        } else if (msg.startsWith("Cloudflare HTTP 403", true) ||
+                            msg.startsWith("Cloudflare HTTP 503", true) ||
+                            msg.contains("Cloudflare check required", true) ||
+                            msg.contains("blocked by Cloudflare", true)
+                        ) {
+                            hitCloudflare = true
+                            cloudflareError = err
                         }
                     }.getOrNull()
                     if (!url.isNullOrBlank()) return url
-                    if (hitRateLimit) return null
+                    if (hitRateLimit || hitAuthExpired || hitCloudflare) return null
                 }
             }
             return null
@@ -1279,6 +1347,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val cachedTok = tokenCache[portal.id]
         if (!cachedEp.isNullOrBlank() && !cachedTok.isNullOrBlank()) {
             attemptWithPair(cachedEp, cachedTok)?.let { return it }
+            cloudflareError?.let { throw it }
             // Cached token may be expired — force a fresh handshake + get_profile!
             tokenCache.remove(portal.id)
             profiledTokens.remove(portal.id)
@@ -1287,11 +1356,15 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val freshPair = runCatching {
             handshake(portal, userAgent)
         }.getOrElse { err ->
+            val msg = err.message.orEmpty()
+            val isCfErr = msg.contains("Cloudflare", true)
+            if (isCfErr) throw err
             if (isPlayableScheme(fallbackUrl)) return fallbackUrl
             throw err
         }
 
         attemptWithPair(freshPair.first, freshPair.second)?.let { return it }
+        cloudflareError?.let { throw it }
 
         if (isPlayableScheme(fallbackUrl)) return fallbackUrl
         throw IllegalStateException("Portal did not return a playable stream URL for this channel")
