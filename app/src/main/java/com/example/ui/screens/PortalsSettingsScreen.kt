@@ -501,24 +501,17 @@ fun PortalsSettingsScreen(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        val engines = listOf(
-                            PlayerEngineMode.AUTO to if (isKurdish) "خۆکار (MPV + EXO)" else "Auto (MPV + EXO)",
-                            PlayerEngineMode.MPV to if (isKurdish) "mpv HEVC/H.265" else "mpv-android HEVC/H.265",
-                            PlayerEngineMode.EXO to "ExoPlayer Pro",
+                        FilterChip(
+                            selected = true,
+                            onClick = { onSelectPlayerEngine(PlayerEngineMode.EXO) },
+                            label = { Text("ExoPlayer • Media3 1.5.1", maxLines = 1) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                containerColor = ObsidianBg,
+                                labelColor = TextSecondary,
+                            ),
                         )
-                        engines.forEach { (mode, label) ->
-                            FilterChip(
-                                selected = preferences.playerEngineMode == mode,
-                                onClick = { onSelectPlayerEngine(mode) },
-                                label = { Text(label, maxLines = 1) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
-                                    selectedLabelColor = MaterialTheme.colorScheme.primary,
-                                    containerColor = ObsidianBg,
-                                    labelColor = TextSecondary,
-                                ),
-                            )
-                        }
                     }
 
                     Spacer(Modifier.height(12.dp))

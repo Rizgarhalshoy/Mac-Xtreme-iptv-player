@@ -415,8 +415,9 @@ class StalkerCookieJar : CookieJar {
         }
 
         /**
-         * Returns true ONLY when an HTTP response is an actual Cloudflare block/challenge —
-         * NOT on normal 200 OK video/JSON responses that happen to transit Cloudflare CDN.
+         * Returns true ONLY when an HTTP response is an actual Cloudflare browser/JS challenge —
+         * NOT on normal 200 OK CDN responses and NOT on 520-526 origin server errors
+         * (which show a blank/error page in WebView because the origin server reset/rejected the request).
          */
         fun isCloudflareChallengeResponse(
             code: Int,
@@ -426,9 +427,6 @@ class StalkerCookieJar : CookieJar {
         ): Boolean {
             if (!cfMitigatedHeader.isNullOrBlank()) return true
             val hasCfHeader = serverHeader?.contains("cloudflare", true) == true || !cfRayHeader.isNullOrBlank()
-            if (code in 520..526 && (hasCfHeader || code == 520 || code == 521 || code == 522 || code == 524 || code == 525 || code == 526)) {
-                return true
-            }
             if ((code == 403 || code == 503) && hasCfHeader) {
                 return true
             }

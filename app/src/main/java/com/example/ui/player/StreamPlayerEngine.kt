@@ -38,7 +38,6 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 enum class ActiveEngine(val shortLabel: String) {
-    MPV("MPV"),
     EXO("EXO"),
 }
 
@@ -264,7 +263,10 @@ object StreamPlayerEngine {
             lowerAttempt.contains("/play/live.php") ||
                 lowerAttempt.contains("/play/movie.php") ||
                 lowerAttempt.contains("/play/series.php") ||
-                lowerAttempt.contains("play_token=")
+                lowerAttempt.contains("/streaming/clients_live.php") ||
+                lowerAttempt.contains("/live/play/") ||
+                lowerAttempt.contains("play_token=") ||
+                lowerAttempt.contains("token=")
             )
         val hasCfClearance = baseHeaders.entries.any {
             it.key.equals("Cookie", true) && it.value.contains("cf_clearance=", true)
@@ -408,9 +410,9 @@ object StreamPlayerEngine {
                         uri.encodedPath?.take(40)?.let { append(it) }
                     }
                     if (hostPath.isNotBlank()) {
-                        "Cloudflare HTTP ${cause.responseCode} ($hostPath) — Origin server rejected request"
+                        "Origin server error HTTP ${cause.responseCode} ($hostPath) — Server closed or rejected request"
                     } else {
-                        "Cloudflare HTTP ${cause.responseCode} — Origin server rejected request"
+                        "Origin server error HTTP ${cause.responseCode} — Server closed or rejected request"
                     }
                 }
                 in 500..599 -> "HTTP ${cause.responseCode} — Server error"
@@ -426,10 +428,10 @@ object StreamPlayerEngine {
                 "HTTP stream blocked by system policy"
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
-                "Unsupported stream format — switched engines"
+                "Unsupported stream format — trying alternate mode"
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODING_FAILED ->
-                "Codec not supported by hardware — try SW decoder or mpv Engine"
+                "Codec not supported by hardware — try SW Mode"
             else -> {
                 val rootMsg = cause?.message?.takeIf { it.isNotBlank() }
                 if (rootMsg != null) "${error.errorCodeName}: $rootMsg" else error.errorCodeName

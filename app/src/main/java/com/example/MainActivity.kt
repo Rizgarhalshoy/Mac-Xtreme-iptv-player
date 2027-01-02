@@ -577,9 +577,10 @@ fun KurdStbApp(
                     val isKurdish = preferences.language == com.example.localization.AppLanguage.KURDISH
                     val altUrl = err.alternateSchemeUrl
                     val altSchemeLabel = if (altUrl?.startsWith("https://", true) == true) "HTTPS" else "HTTP"
-                    val showCfCheck = err.rawError.contains("Cloudflare", true) ||
+                    val showCfCheck = (err.rawError.contains("Cloudflare", true) ||
                         err.friendlyMessage.contains("Cloudflare", true) ||
-                        listOf("403", "520", "521", "522", "523", "524", "525", "526").any { err.rawError.contains(it) }
+                        err.rawError.contains("cf-mitigated", true)) &&
+                        listOf("520", "521", "522", "523", "524", "525", "526").none { err.rawError.contains("HTTP $it") }
                     AlertDialog(
                         onDismissRequest = viewModel::dismissSyncError,
                         containerColor = ObsidianSurface,

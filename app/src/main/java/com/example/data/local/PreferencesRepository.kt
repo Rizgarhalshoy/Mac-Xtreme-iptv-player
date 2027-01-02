@@ -42,16 +42,11 @@ enum class BufferProfile(val key: String, val minMs: Int, val maxMs: Int, val pl
 }
 
 enum class PlayerEngineMode(val key: String) {
-    AUTO("auto"),
-    MPV("mpv"),
+    AUTO("exo"),
     EXO("exo");
 
     companion object {
-        fun fromKey(key: String): PlayerEngineMode = when (key.lowercase()) {
-            "mpv", "vlc" -> MPV
-            "exo" -> EXO
-            else -> AUTO
-        }
+        fun fromKey(key: String): PlayerEngineMode = EXO
     }
 }
 
@@ -72,7 +67,7 @@ data class AppPreferences(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val accentTheme: AccentTheme = AccentTheme.CYAN_SKY,
     val aspectRatioMode: AspectRatioMode = AspectRatioMode.FIT,
-    val playerEngineMode: PlayerEngineMode = PlayerEngineMode.AUTO,
+    val playerEngineMode: PlayerEngineMode = PlayerEngineMode.EXO,
     val decoderMode: DecoderMode = DecoderMode.HW_PLUS,
     val useTextureView: Boolean = true,
     val preferExternalPlayer: Boolean = false,

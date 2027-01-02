@@ -118,7 +118,6 @@ dependencies {
   implementation(libs.androidx.media3.exoplayer.smoothstreaming)
   implementation(libs.androidx.media3.ui)
   implementation(libs.androidx.media3.datasource.okhttp)
-  implementation(libs.dev.jdtech.mpv.libmpv)
   implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:

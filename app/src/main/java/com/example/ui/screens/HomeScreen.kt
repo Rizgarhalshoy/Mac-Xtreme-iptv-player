@@ -1130,7 +1130,7 @@ private fun FormatSupportStrip() {
         "4K UHD" to RatingAmber,
         "HEVC/H.265" to OnlineEmerald,
         "HLS • TS • MKV" to CatchupTeal,
-        "MPV + EXO" to Color(0xFFF43F5E),
+        "EXO • Media3 1.5.1" to Color(0xFF38BDF8),
     )
     Row(
         modifier = Modifier

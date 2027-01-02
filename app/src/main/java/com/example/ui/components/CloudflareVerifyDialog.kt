@@ -120,15 +120,12 @@ fun CloudflareVerifyDialog(
                 if (!alternateStreamUrl.isNullOrBlank() && alternateStreamUrl != activeUrl) {
                     cookieJar.importCookieString(alternateStreamUrl, combined, ua)
                 }
-            } else if (!ua.isNullOrBlank()) {
-                cookieJar.setVerifiedUserAgent(activeUrl, ua)
-                if (!alternateStreamUrl.isNullOrBlank()) {
-                    cookieJar.setVerifiedUserAgent(alternateStreamUrl, ua)
-                }
             }
-            cookieJar.markCloudflareHost(activeUrl)
-            if (!alternateStreamUrl.isNullOrBlank()) {
-                cookieJar.markCloudflareHost(alternateStreamUrl)
+            if (hasClearance) {
+                cookieJar.markCloudflareHost(activeUrl)
+                if (!alternateStreamUrl.isNullOrBlank()) {
+                    cookieJar.markCloudflareHost(alternateStreamUrl)
+                }
             }
             onVerified(totalImported)
             return true
@@ -268,27 +265,51 @@ fun CloudflareVerifyDialog(
                                         return !allowed
                                     }
 
+                                    override fun onReceivedHttpError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        errorResponse: android.webkit.WebResourceResponse?,
+                                    ) {
+                                        if (request?.isForMainFrame == true) {
+                                            val code = errorResponse?.statusCode ?: 0
+                                            if (code in 520..526) {
+                                                statusText = if (isKurdish) {
+                                                    "سێرڤەر هەڵەی HTTP $code گەڕاندەوە (ئەمە پشکنینی Cloudflare نییە)"
+                                                } else {
+                                                    "Origin server returned HTTP $code (not a Cloudflare check)"
+                                                }
+                                            } else if (code >= 400) {
+                                                statusText = if (isKurdish) "هەڵەی HTTP $code" else "HTTP $code from server"
+                                            }
+                                        }
+                                    }
+
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         val title = view?.title.orEmpty()
                                         val lowerTitle = title.lowercase(Locale.US)
                                         val isChallenge = lowerTitle.contains("just a moment") ||
                                             lowerTitle.contains("checking your browser") ||
                                             lowerTitle.contains("attention required")
+                                        val rawCookies = if (!url.isNullOrBlank()) {
+                                            runCatching {
+                                                CookieManager.getInstance().getCookie(url)
+                                            }.getOrNull().orEmpty()
+                                        } else ""
+                                        val hasClearance = rawCookies.contains("cf_clearance=", true)
+                                        if (!url.isNullOrBlank() && !hasAutoFinished && hasClearance && !isChallenge) {
+                                            hasAutoFinished = true
+                                            captureAndFinish(url, isManual = false)
+                                            return
+                                        }
                                         statusText = if (isChallenge) {
                                             if (isKurdish) "تکایە پشکنینی سەر شاشە تەواو بکە"
                                             else "Complete the check above to continue"
+                                        } else if (title.isBlank() && !hasClearance) {
+                                            if (isKurdish) "پەڕە بەتاڵ بوو — سێرڤەر پشکنینی Cloudflareی نەگەڕاندەوە"
+                                            else "No Cloudflare challenge shown (origin returned empty page)"
                                         } else {
                                             if (isKurdish) "ئامادەیە — کلیک لە بەکارهێنانی دانیشتن بکە"
                                             else "Page loaded — tap Use Session & Retry"
-                                        }
-                                        if (!url.isNullOrBlank() && !hasAutoFinished) {
-                                            val rawCookies = runCatching {
-                                                CookieManager.getInstance().getCookie(url)
-                                            }.getOrNull().orEmpty()
-                                            if (rawCookies.contains("cf_clearance=", true) && !isChallenge) {
-                                                hasAutoFinished = true
-                                                captureAndFinish(url, isManual = false)
-                                            }
                                         }
                                     }
                                 }
@@ -464,6 +485,18 @@ fun SilentCloudflareAutoVerify(
                             return !allowed
                         }
 
+                        override fun onReceivedHttpError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            errorResponse: android.webkit.WebResourceResponse?,
+                        ) {
+                            // Origin 520-526 errors cannot be resolved by a browser check — fail fast!
+                            if (!finished && request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) in 520..526) {
+                                finished = true
+                                onResult(false)
+                            }
+                        }
+
                         override fun onPageFinished(view: WebView?, url: String?) {
                             if (finished || url.isNullOrBlank()) return
                             val lowerTitle = view?.title.orEmpty().lowercase(Locale.US)
@@ -471,16 +504,7 @@ fun SilentCloudflareAutoVerify(
                                 lowerTitle.contains("checking your browser") ||
                                 lowerTitle.contains("attention required")
                             if (!isChallenge) {
-                                // Only succeed immediately if cf_clearance exists or the page loaded past any challenge
-                                if (!finishWithCookies(url, requireClearance = true)) {
-                                    // Give JS a brief moment to settle in case redirect sets clearance cookie
-                                    val rawCookies = runCatching {
-                                        CookieManager.getInstance().getCookie(url)
-                                    }.getOrNull().orEmpty()
-                                    if (rawCookies.contains("cf_clearance=", true) || rawCookies.contains("__cf_bm=", true)) {
-                                        finishWithCookies(url, requireClearance = false)
-                                    }
-                                }
+                                finishWithCookies(url, requireClearance = true)
                             }
                         }
                     }

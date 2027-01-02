@@ -370,12 +370,10 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     append(" — Server rate-limited requests (wait a few seconds and retry)")
                 }
                 in 520..526 -> {
-                    lastHitCloudflareRef = true
-                    cookieJarRef?.markCloudflareHost(finalUrl)
                     buildString {
-                        append("Cloudflare HTTP $code")
+                        append("Origin server error HTTP $code")
                         if (host.isNotBlank()) append(" ($host$path)")
-                        append(" — Tap Verify Cloudflare or try another channel/network")
+                        append(" — Server closed or rejected connection")
                     }
                 }
                 else -> {
@@ -599,11 +597,6 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             "Accept" to "*/*",
         )
 
-        val mpvClean = linkedMapOf(
-            "User-Agent" to "mpv 0.39.0",
-            "Accept" to "*/*",
-        )
-
         val ffmpegMinimal = linkedMapOf(
             "User-Agent" to "Lavf/61.7.100",
             "Accept" to "*/*",
@@ -645,7 +638,6 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             add(RequestProfile("cookie_only", cookieOnly, sendRange = false, useConnectionClose = true, useSessionCookies = false))
             add(RequestProfile("ua_only", uaOnly, sendRange = false, useConnectionClose = false, useSessionCookies = false))
             add(RequestProfile("vlc_keepalive", vlcKeepAlive, sendRange = false, useConnectionClose = false, useSessionCookies = false))
-            add(RequestProfile("mpv_clean", mpvClean, sendRange = false, useConnectionClose = true, useSessionCookies = false))
             add(RequestProfile("ffmpeg_clean", ffmpegMinimal, sendRange = false, useConnectionClose = true, useSessionCookies = false))
             add(RequestProfile("smarters_clean", smartersMinimal, sendRange = false, useConnectionClose = true, useSessionCookies = false))
             add(RequestProfile("h2_browser", chromeClean, sendRange = false, useConnectionClose = false, useHttp2 = true, sendIdentityEncoding = false, useSessionCookies = false))
@@ -695,9 +687,9 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         val lavfClean = baseProfiles.firstOrNull { it.label == "ffmpeg_clean" }
             ?.copy(sendIdentityEncoding = false, useSessionCookies = false)
         val verifiedUa = cookieJarRef?.getVerifiedUserAgent(startUrl)
-        val hasVerifiedSession = cookieJarRef?.hasClearanceCookie(startUrl) == true ||
-            cookieJarRef?.hasRecentVerification(startUrl) == true
-        val browserCfH2 = if (hasVerifiedSession && !verifiedUa.isNullOrBlank()) {
+        val hasRealCfClearance = cookieJarRef?.hasClearanceCookie(startUrl) == true
+        val hasVerifiedSession = hasRealCfClearance
+        val browserCfH2 = if (hasRealCfClearance && !verifiedUa.isNullOrBlank()) {
             val origin = PortalUrlHelper.extractOrigin(startUrl)
             val browserHeaders = linkedMapOf<String, String>(
                 "User-Agent" to verifiedUa,
@@ -786,6 +778,9 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                         // Send Cookie + UA WITHOUT Authorization/X-User-Agent FIRST so media edges never
                         // reject/burn a single-use Stalker live play_token!
                         noAuthOrXua?.let(::add)
+                        // Some Stalker/XUI origin servers behind Cloudflare throw HTTP 520 when extra cookies/headers
+                        // are present on /play/live.php — try a clean VLC request next!
+                        vlcClean?.let(::add)
                         magStb?.let(::add)
                         fullStb?.let(::add)
                     } else {
@@ -803,12 +798,13 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     if (isKnownCfHost && isHttps && h2Browser != null && none { it.label == "h2_browser" }) {
                         add(h2Browser)
                     }
-                }.distinctBy { it.label }.take(if (isPlaylistChild) 2 else if (isTokenizedStalkerUrl) 3 else 4).ifEmpty { baseProfiles.take(3) }
+                }.distinctBy { it.label }.take(if (isPlaylistChild) 2 else 4).ifEmpty { baseProfiles.take(3) }
             } else {
                 buildList {
                     if (isHttps && browserCfH2 != null) add(browserCfH2)
                     if (isTokenizedStalkerUrl) {
                         noAuthOrXua?.let(::add)
+                        vlcClean?.let(::add)
                         fullStb?.let(::add)
                         if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
                     } else {
