@@ -1,5 +1,7 @@
 package com.example.data.remote
 
+import android.util.JsonReader
+import android.util.JsonToken
 import com.example.data.local.CategoryEntity
 import com.example.data.local.ContentType
 import com.example.data.local.EpgProgramEntity
@@ -30,15 +32,25 @@ data class StalkerSyncResult(
     val expiryDate: String,
     val workingEndpoint: String,
     val categories: List<CategoryEntity>,
-    val streams: List<StreamItemEntity>,
+    val streams: List<StreamItemEntity> = emptyList(),
+    val liveCount: Int = 0,
+    val movieCount: Int = 0,
+    val seriesCount: Int = 0,
 )
 
 class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
 
     private val probeClient: OkHttpClient by lazy {
         okHttpClient.newBuilder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val syncClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
             .build()
     }
 
@@ -131,6 +143,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     } else origin
                     put("Referer", "$safeOrigin/c/")
                     put("Accept-Language", "en-US,en;q=0.9")
+                    CloudflareWebViewBridge.buildSecChUa(verifiedUa).forEach { (hk, hv) -> put(hk, hv) }
                 }
             }
         }
@@ -223,13 +236,20 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             .header("X-User-Agent", "Model: MAG254; Link: WiFi")
             .header("Accept", "*/*")
             .header("Cookie", buildCookieHeader(portal, encodeMac = encodeMacCookie, targetUrl = url))
+        if (hasRealClearanceOnUrl && !verifiedUa.isNullOrBlank()) {
+            CloudflareWebViewBridge.buildSecChUa(verifiedUa).forEach { (hk, hv) ->
+                builder.header(hk, hv)
+            }
+            builder.header("Accept-Language", "en-US,en;q=0.9")
+        }
         if (!origin.isNullOrBlank()) {
             builder.header("Referer", "$origin/c/")
         }
         if (!token.isNullOrBlank()) {
             builder.header("Authorization", "Bearer $token")
         }
-        client.newCall(builder.build()).execute().use { resp ->
+        var hitCloudflareError: IOException? = null
+        val okText = client.newCall(builder.build()).execute().use { resp ->
             val isCfChallenge = StalkerCookieJar.isCloudflareChallengeResponse(
                 code = resp.code,
                 serverHeader = resp.header("Server"),
@@ -248,10 +268,212 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     .trim()
                     .take(100)
                 val suffix = if (snippet.isNotBlank() && !snippet.equals("null", true)) " ($snippet)" else ""
-                val prefix = if (isCfChallenge || isCfChallengeBody) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
-                throw IOException("$prefix$suffix")
+                val isCf = isCfChallenge || isCfChallengeBody
+                val prefix = if (isCf) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
+                val err = IOException("$prefix$suffix")
+                if (isCf) {
+                    hitCloudflareError = err
+                    return@use null
+                }
+                throw err
+            }
+            if (isCfChallengeBody) {
+                hitCloudflareError = IOException("Cloudflare check required on portal")
+                return@use null
             }
             bodyText
+        }
+        if (okText != null) return@withContext okText
+
+        // Strong Cloudflare JA3/JA4 fallback: execute the request directly inside Chromium WebView!
+        val wvResult = CloudflareWebViewBridge.fetchText(
+            url = url,
+            referer = origin?.let { "$it/c/" },
+            accept = "*/*",
+            timeoutMs = 22_000L,
+            autoVerifyIfNeeded = true,
+        )
+        if (wvResult != null && wvResult.statusCode in 200..299 && !wvResult.isCloudflareChallenge) {
+            return@withContext wvResult.bodyText
+        }
+        throw (hitCloudflareError ?: IOException("Cloudflare check required on portal"))
+    }
+
+    /**
+     * Streams Stalker get_all_channels directly from the socket via JsonReader in 2000-row batches
+     * so huge 50,000+ channel portals (30MB–60MB JSON) sync cleanly without OOM crashes.
+     */
+    private suspend fun streamAllLiveChannels(
+        endpoint: String,
+        portal: PortalEntity,
+        query: String,
+        token: String,
+        userAgent: String,
+        genreMap: MutableMap<String, String>,
+        favoriteLiveIds: Set<String>,
+        added: MutableSet<String>,
+        epOrigin: String?,
+        onBatch: suspend (batch: List<StreamItemEntity>, extraCats: List<CategoryEntity>) -> Unit,
+    ): Int = withContext(Dispatchers.IO) {
+        val sep = if (endpoint.contains('?')) '&' else '?'
+        val rawUrl = "$endpoint$sep$query&JsHttpRequest=1-xml"
+        val jar = okHttpClient.cookieJar as? StalkerCookieJar
+        val url = if (rawUrl.startsWith("http://", true) && jar?.hasClearanceCookie(rawUrl) == true) {
+            PortalUrlHelper.toggleHttpScheme(rawUrl) ?: rawUrl
+        } else rawUrl
+        val origin = PortalUrlHelper.extractOrigin(url) ?: PortalUrlHelper.extractOrigin(endpoint)
+        val hasClearanceOnUrl = jar?.getCookieMapFor(url)?.keys?.any { it.equals("cf_clearance", true) } == true
+        val verifiedUa = jar?.getVerifiedUserAgent(url)?.takeIf { hasClearanceOnUrl }
+        val ua = verifiedUa ?: userAgent.ifBlank {
+            "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
+        }
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", ua)
+            .header("X-User-Agent", "Model: MAG254; Link: WiFi")
+            .header("Accept", "*/*")
+            .header("Cookie", buildCookieHeader(portal, encodeMac = true, targetUrl = url))
+            .header("Authorization", "Bearer $token")
+        if (hasClearanceOnUrl && !verifiedUa.isNullOrBlank()) {
+            CloudflareWebViewBridge.buildSecChUa(verifiedUa).forEach { (hk, hv) -> builder.header(hk, hv) }
+            builder.header("Accept-Language", "en-US,en;q=0.9")
+        }
+        if (!origin.isNullOrBlank()) builder.header("Referer", "$origin/c/")
+
+        syncClient.newCall(builder.build()).execute().use { resp ->
+            val isCfHdr = StalkerCookieJar.isCloudflareChallengeResponse(
+                code = resp.code,
+                serverHeader = resp.header("Server"),
+                cfRayHeader = resp.header("CF-RAY"),
+                cfMitigatedHeader = resp.header("cf-mitigated"),
+            )
+            if (isCfHdr) jar?.markCloudflareHost(url)
+            if (!resp.isSuccessful) {
+                throw IOException(if (isCfHdr) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}")
+            }
+            val body = resp.body ?: return@withContext 0
+            val bis = java.io.BufferedInputStream(body.byteStream(), 64 * 1024)
+            bis.mark(512)
+            val peek = ByteArray(256)
+            val peekLen = bis.read(peek)
+            if (peekLen <= 0) return@withContext 0
+            val head = String(peek, 0, peekLen, Charsets.UTF_8).removePrefix("\uFEFF").trimStart()
+            bis.reset()
+            if (StalkerCookieJar.isCloudflareChallengeHtml(head)) {
+                jar?.markCloudflareHost(url)
+                throw IOException("Cloudflare check required on portal")
+            }
+            val reader = JsonReader(java.io.InputStreamReader(bis, Charsets.UTF_8))
+            reader.isLenient = true
+
+            fun JsonReader.nextSafeString(): String = when (peek()) {
+                JsonToken.NULL -> { nextNull(); "" }
+                JsonToken.BOOLEAN -> nextBoolean().toString()
+                JsonToken.NUMBER -> nextString()
+                JsonToken.STRING -> nextString()
+                else -> { skipValue(); "" }
+            }
+
+            val batch = ArrayList<StreamItemEntity>(2000)
+            val extraCats = ArrayList<CategoryEntity>(64)
+            var count = 0
+
+            suspend fun readChannelArray() {
+                if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+                    reader.skipValue()
+                    return
+                }
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                        reader.skipValue()
+                        continue
+                    }
+                    var id = ""
+                    var name = ""
+                    var genreId = "0"
+                    var cmd = ""
+                    var logo = ""
+                    var xmltvId = ""
+                    var num = 0
+                    var archive = 0
+                    reader.beginObject()
+                    while (reader.hasNext()) {
+                        when (reader.nextName()) {
+                            "id" -> id = reader.nextSafeString().trim()
+                            "name" -> name = reader.nextSafeString()
+                            "tv_genre_id" -> genreId = reader.nextSafeString().trim().ifBlank { "0" }
+                            "cmd" -> cmd = reader.nextSafeString()
+                            "logo" -> logo = reader.nextSafeString()
+                            "xmltv_id" -> xmltvId = reader.nextSafeString().takeUnless { it == "null" }.orEmpty()
+                            "number" -> num = reader.nextSafeString().toIntOrNull() ?: 0
+                            "enable_tv_archive" -> archive = reader.nextSafeString().toIntOrNull() ?: 0
+                            else -> reader.skipValue()
+                        }
+                    }
+                    reader.endObject()
+                    if (id.isBlank() || !added.add(id)) continue
+                    val resolvedGenre = genreMap[genreId] ?: run {
+                        val newName = if (genreId == "0") "General" else "Live #$genreId"
+                        genreMap[genreId] = newName
+                        extraCats += CategoryEntity(
+                            portalId = portal.id,
+                            remoteId = genreId,
+                            name = newName,
+                            contentType = ContentType.LIVE,
+                        )
+                        newName
+                    }
+                    batch += StreamItemEntity(
+                        portalId = portal.id,
+                        remoteId = id,
+                        contentType = ContentType.LIVE,
+                        title = name.ifBlank { "Channel" },
+                        categoryId = genreId,
+                        categoryName = resolvedGenre,
+                        logoUrl = resolveStalkerAssetUrl(logo, epOrigin),
+                        cmd = cmd,
+                        streamUrl = PortalUrlHelper.cleanStalkerCmdUrl(cmd, epOrigin),
+                        epgChannelId = xmltvId.ifBlank { id },
+                        channelNumber = if (num > 0) num else added.size,
+                        hasCatchup = archive == 1,
+                        isFavorite = id in favoriteLiveIds,
+                    )
+                    count++
+                    if (batch.size >= 2000) {
+                        val catsCopy = if (extraCats.isNotEmpty()) extraCats.toList().also { extraCats.clear() } else emptyList()
+                        onBatch(batch.toList(), catsCopy)
+                        batch.clear()
+                    }
+                }
+                reader.endArray()
+            }
+
+            if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    if (reader.nextName() == "js") {
+                        when (reader.peek()) {
+                            JsonToken.BEGIN_OBJECT -> {
+                                reader.beginObject()
+                                while (reader.hasNext()) {
+                                    if (reader.nextName() == "data") readChannelArray() else reader.skipValue()
+                                }
+                                reader.endObject()
+                            }
+                            JsonToken.BEGIN_ARRAY -> readChannelArray()
+                            else -> reader.skipValue()
+                        }
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                reader.endObject()
+            }
+            if (batch.isNotEmpty() || extraCats.isNotEmpty()) {
+                onBatch(batch.toList(), extraCats.toList())
+            }
+            count
         }
     }
 
@@ -565,6 +787,14 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             streams: List<StreamItemEntity>,
             extraCategories: List<CategoryEntity>,
         ) -> Unit = { _, _, _ -> },
+        onSectionBegin: suspend (type: ContentType) -> Unit = {},
+        onSectionBatch: suspend (
+            type: ContentType,
+            batch: List<StreamItemEntity>,
+            extraCategories: List<CategoryEntity>,
+            runningCount: Int,
+        ) -> Unit = { _, _, _, _ -> },
+        onSectionFinish: suspend (type: ContentType, totalCount: Int) -> Unit = { _, _ -> },
     ): StalkerSyncResult {
         val (endpoint, token) = handshake(portal, userAgent)
         ensureProfileInitialized(endpoint, portal, token, userAgent)
@@ -579,7 +809,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val macNorm = normalizedMac(portal.macAddress)
         val macParam = if (macNorm.isNotBlank()) "&mac=${URLEncoder.encode(macNorm, "UTF-8")}" else ""
 
-        // PHASE 1: Fetch account info + ALL 3 server category lists together so categories appear FAST
+        // PHASE 1: Fetch account info + ALL 3 server category lists
         suspend fun fetchAccountInfoPair(): Pair<String, String> {
             var localStatus = "Active"
             var localExpiry = ""
@@ -625,9 +855,13 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val (infoPair, liveCatsPair, vodCatsPair, seriesCatsPair) = if (isCfHost) {
             // Keep Cloudflare hosts sequential to avoid HTTP 429 rate-limit bans
             val info = fetchAccountInfoPair()
-            val liveC = runCatching {
+            val liveCRes = runCatching {
                 executeRaw(endpoint, portal, "type=itv&action=get_genres", token, userAgent, client = probeClient)
-            }.map { parseStalkerCategories(it, portal.id, ContentType.LIVE, "General") }
+            }
+            liveCRes.exceptionOrNull()?.let { err ->
+                if (err.message.orEmpty().contains("Cloudflare", true)) throw err
+            }
+            val liveC = liveCRes.map { parseStalkerCategories(it, portal.id, ContentType.LIVE, "General") }
                 .getOrDefault(linkedMapOf<String, String>() to emptyList())
             val vodC = runCatching {
                 executeRaw(endpoint, portal, "type=vod&action=get_categories", token, userAgent, client = probeClient)
@@ -644,8 +878,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                 val liveDef = async {
                     runCatching {
                         executeRaw(endpoint, portal, "type=itv&action=get_genres", token, userAgent, client = probeClient)
-                    }.map { parseStalkerCategories(it, portal.id, ContentType.LIVE, "General") }
-                        .getOrDefault(linkedMapOf<String, String>() to emptyList())
+                    }
                 }
                 val vodDef = async {
                     runCatching {
@@ -659,7 +892,13 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     }.map { parseStalkerCategories(it, portal.id, ContentType.SERIES, "Series") }
                         .getOrDefault(linkedMapOf<String, String>() to emptyList())
                 }
-                Quad(infoDef.await(), liveDef.await(), vodDef.await(), serDef.await())
+                val liveCRes = liveDef.await()
+                liveCRes.exceptionOrNull()?.let { err ->
+                    if (err.message.orEmpty().contains("Cloudflare", true)) throw err
+                }
+                val liveC = liveCRes.map { parseStalkerCategories(it, portal.id, ContentType.LIVE, "General") }
+                    .getOrDefault(linkedMapOf<String, String>() to emptyList())
+                Quad(infoDef.await(), liveC, vodDef.await(), serDef.await())
             }
         }
 
@@ -674,38 +913,82 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         // Publish categories & expiry IMMEDIATELY to Room/UI
         onCategoriesReady(status, expiryDate, endpoint, allCategories.toList())
 
-        // PHASE 2: Fetch Live channels immediately so Live TV becomes playable fast
-        val liveStreams = mutableListOf<StreamItemEntity>()
-        val extraLiveCats = mutableListOf<CategoryEntity>()
+        // PHASE 2: Stream-parse Live channels in 2000-row batches directly into Room!
+        onSectionBegin(ContentType.LIVE)
+        var liveCount = 0
         val liveAdded = mutableSetOf<String>()
         for (q in listOf(
             "type=itv&action=get_all_channels",
             "type=itv&action=get_all_channels&force_ch_link_check=0",
         )) {
-            val ok = runCatching {
-                val body = executeRaw(endpoint, portal, q, token, userAgent)
-                val dataArr = extractDataArray(parseJsonSafely(body))
-                appendLiveChannels(dataArr, portal, genreMap, favoriteLiveIds, liveAdded, liveStreams, epOrigin, extraLiveCats)
-            }.isSuccess
-            if (ok && liveAdded.isNotEmpty()) break
+            val res = runCatching {
+                streamAllLiveChannels(
+                    endpoint = endpoint,
+                    portal = portal,
+                    query = q,
+                    token = token,
+                    userAgent = userAgent,
+                    genreMap = genreMap,
+                    favoriteLiveIds = favoriteLiveIds,
+                    added = liveAdded,
+                    epOrigin = epOrigin,
+                    onBatch = { batch, extra ->
+                        liveCount += batch.size
+                        allCategories += extra
+                        onSectionBatch(ContentType.LIVE, batch, extra, liveCount)
+                    },
+                )
+            }
+            res.exceptionOrNull()?.let { err ->
+                if (err.message.orEmpty().contains("Cloudflare", true)) {
+                    // Fallback through executeRaw (which routes through Chromium WebView bridge!)
+                    val fallbackBody = runCatching { executeRaw(endpoint, portal, q, token, userAgent, client = syncClient) }.getOrNull()
+                    if (!fallbackBody.isNullOrBlank()) {
+                        val parsedArr = runCatching { extractDataArray(parseJsonSafely(fallbackBody)) }.getOrNull()
+                        if (parsedArr != null && parsedArr.length() > 0) {
+                            val chunk = mutableListOf<StreamItemEntity>()
+                            val extra = mutableListOf<CategoryEntity>()
+                            appendLiveChannels(parsedArr, portal, genreMap, favoriteLiveIds, liveAdded, chunk, epOrigin, extra)
+                            if (chunk.isNotEmpty()) {
+                                liveCount += chunk.size
+                                allCategories += extra
+                                onSectionBatch(ContentType.LIVE, chunk, extra, liveCount)
+                            }
+                        }
+                    }
+                }
+            }
+            if (liveAdded.isNotEmpty()) break
         }
         if (liveAdded.isEmpty()) {
+            // On Cloudflare hosts with no get_all_channels, only pre-fetch first pages (avoid 1500+ requests/429 ban!)
+            // Remaining categories load on demand instantly when tapped.
+            val pageCap = if (isCfHost && genreMap.isNotEmpty()) 12 else 1500
+            val chunk = mutableListOf<StreamItemEntity>()
+            val extra = mutableListOf<CategoryEntity>()
             fetchAllStalkerPages(
                 endpoint = endpoint,
                 portal = portal,
                 baseQuery = "type=itv&action=get_ordered_list&genre=*&force_ch_link_check=&fav=0&sortby=number",
                 token = token,
                 userAgent = userAgent,
-                maxPages = 1500,
+                maxPages = pageCap,
                 isCfHost = isCfHost,
             ) { arr ->
                 val before = liveAdded.size
-                appendLiveChannels(arr, portal, genreMap, favoriteLiveIds, liveAdded, liveStreams, epOrigin, extraLiveCats)
+                appendLiveChannels(arr, portal, genreMap, favoriteLiveIds, liveAdded, chunk, epOrigin, extra)
                 liveAdded.size - before
             }
+            if (chunk.isNotEmpty() || extra.isNotEmpty()) {
+                liveCount += chunk.size
+                allCategories += extra
+                onSectionBatch(ContentType.LIVE, chunk, extra, liveCount)
+            }
         }
-        if (liveAdded.isEmpty() && genreMap.isNotEmpty()) {
-            for (genreId in genreMap.keys.toList()) {
+        if (liveAdded.isEmpty() && genreMap.isNotEmpty() && !isCfHost) {
+            val chunk = mutableListOf<StreamItemEntity>()
+            val extra = mutableListOf<CategoryEntity>()
+            for (genreId in genreMap.keys.toList().take(30)) {
                 val encGenre = URLEncoder.encode(genreId, "UTF-8")
                 fetchAllStalkerPages(
                     endpoint = endpoint,
@@ -713,19 +996,23 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     baseQuery = "type=itv&action=get_ordered_list&genre=$encGenre&force_ch_link_check=&fav=0&sortby=number",
                     token = token,
                     userAgent = userAgent,
-                    maxPages = 100,
+                    maxPages = 20,
                     isCfHost = isCfHost,
                 ) { arr ->
                     val before = liveAdded.size
-                    appendLiveChannels(arr, portal, genreMap, favoriteLiveIds, liveAdded, liveStreams, epOrigin, extraLiveCats)
+                    appendLiveChannels(arr, portal, genreMap, favoriteLiveIds, liveAdded, chunk, epOrigin, extra)
                     liveAdded.size - before
                 }
             }
+            if (chunk.isNotEmpty() || extra.isNotEmpty()) {
+                liveCount += chunk.size
+                allCategories += extra
+                onSectionBatch(ContentType.LIVE, chunk, extra, liveCount)
+            }
         }
-        allCategories += extraLiveCats
-        onStreamsSectionReady(ContentType.LIVE, liveStreams, extraLiveCats)
+        onSectionFinish(ContentType.LIVE, liveCount)
 
-        // PHASE 3: Fetch VOD & Series (in parallel on non-CF hosts, sequential on CF)
+        // PHASE 3: Fetch VOD & Series (keep page caps disciplined on Cloudflare hosts; full browsing works via loadCategoryOnDemand!)
         suspend fun fetchVodSection(): Triple<List<StreamItemEntity>, List<StreamItemEntity>, Pair<List<CategoryEntity>, List<CategoryEntity>>> {
             val movieList = mutableListOf<StreamItemEntity>()
             val seriesFromVod = mutableListOf<StreamItemEntity>()
@@ -790,13 +1077,14 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                 return addedCount
             }
 
+            val vodCap = if (isCfHost && vodCatMap.isNotEmpty()) 15 else 250
             fetchAllStalkerPages(
                 endpoint = endpoint,
                 portal = portal,
                 baseQuery = "type=vod&action=get_ordered_list&category=*&sortby=added",
                 token = token,
                 userAgent = userAgent,
-                maxPages = 250,
+                maxPages = vodCap,
                 isCfHost = isCfHost,
                 onPage = ::appendVodArray,
             )
@@ -807,13 +1095,13 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     baseQuery = "type=vod&action=get_ordered_list&sortby=added",
                     token = token,
                     userAgent = userAgent,
-                    maxPages = 250,
+                    maxPages = vodCap,
                     isCfHost = isCfHost,
                     onPage = ::appendVodArray,
                 )
             }
-            if (movieAdded.isEmpty() && vodCatMap.isNotEmpty()) {
-                for (catId in vodCatMap.keys.toList()) {
+            if (movieAdded.isEmpty() && vodCatMap.isNotEmpty() && !isCfHost) {
+                for (catId in vodCatMap.keys.toList().take(20)) {
                     val encCat = URLEncoder.encode(catId, "UTF-8")
                     fetchAllStalkerPages(
                         endpoint = endpoint,
@@ -821,7 +1109,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                         baseQuery = "type=vod&action=get_ordered_list&category=$encCat&sortby=added",
                         token = token,
                         userAgent = userAgent,
-                        maxPages = 40,
+                        maxPages = 20,
                         isCfHost = isCfHost,
                         onPage = ::appendVodArray,
                     )
@@ -873,13 +1161,14 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                 return addedCount
             }
 
+            val seriesCap = if (isCfHost && seriesCatMap.isNotEmpty()) 12 else 200
             fetchAllStalkerPages(
                 endpoint = endpoint,
                 portal = portal,
                 baseQuery = "type=series&action=get_ordered_list&category=*&sortby=added",
                 token = token,
                 userAgent = userAgent,
-                maxPages = 200,
+                maxPages = seriesCap,
                 isCfHost = isCfHost,
                 onPage = ::appendSeriesArray,
             )
@@ -890,13 +1179,13 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     baseQuery = "type=series&action=get_ordered_list&sortby=added",
                     token = token,
                     userAgent = userAgent,
-                    maxPages = 200,
+                    maxPages = seriesCap,
                     isCfHost = isCfHost,
                     onPage = ::appendSeriesArray,
                 )
             }
-            if (added.isEmpty() && seriesCatMap.isNotEmpty()) {
-                for (catId in seriesCatMap.keys.toList()) {
+            if (added.isEmpty() && seriesCatMap.isNotEmpty() && !isCfHost) {
+                for (catId in seriesCatMap.keys.toList().take(20)) {
                     val encCat = URLEncoder.encode(catId, "UTF-8")
                     fetchAllStalkerPages(
                         endpoint = endpoint,
@@ -904,7 +1193,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                         baseQuery = "type=series&action=get_ordered_list&category=$encCat&sortby=added",
                         token = token,
                         userAgent = userAgent,
-                        maxPages = 30,
+                        maxPages = 15,
                         isCfHost = isCfHost,
                         onPage = ::appendSeriesArray,
                     )
@@ -930,25 +1219,29 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             }
         }
 
+        val movieCount = vodResult.first.size
         val mergedSeries = buildList {
             val seen = mutableSetOf<String>()
             for (item in vodResult.second + dedicatedSeriesResult.first) {
                 if (seen.add(item.remoteId)) add(item)
             }
         }
+        val seriesCount = mergedSeries.size
         val mergedExtraSeriesCats = vodResult.third.second + dedicatedSeriesResult.second
         onStreamsSectionReady(ContentType.SERIES, mergedSeries, mergedExtraSeriesCats)
 
         allCategories += vodResult.third.first
         allCategories += mergedExtraSeriesCats
-        val allStreams = liveStreams + vodResult.first + mergedSeries
 
         return StalkerSyncResult(
             status = status,
             expiryDate = expiryDate,
             workingEndpoint = endpoint,
             categories = allCategories,
-            streams = allStreams,
+            streams = emptyList(),
+            liveCount = liveCount,
+            movieCount = movieCount,
+            seriesCount = seriesCount,
         )
     }
 

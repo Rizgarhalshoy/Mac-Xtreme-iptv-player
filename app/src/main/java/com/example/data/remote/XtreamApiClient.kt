@@ -1,6 +1,8 @@
 package com.example.data.remote
 
 import android.util.Base64
+import android.util.JsonReader
+import android.util.JsonToken
 import com.example.data.local.CategoryEntity
 import com.example.data.local.ContentType
 import com.example.data.local.EpgProgramEntity
@@ -40,8 +42,11 @@ data class XtreamAccountInfo(
 data class XtreamSyncResult(
     val accountInfo: XtreamAccountInfo,
     val categories: List<CategoryEntity>,
-    val streams: List<StreamItemEntity>,
+    val streams: List<StreamItemEntity> = emptyList(),
     val resolvedServerUrl: String = "",
+    val liveCount: Int = 0,
+    val movieCount: Int = 0,
+    val seriesCount: Int = 0,
 )
 
 data class EpisodeItem(
@@ -76,8 +81,15 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
 
     private val probeClient: OkHttpClient by lazy {
         okHttpClient.newBuilder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val syncClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
             .build()
     }
 
@@ -132,14 +144,20 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             addAll(buildUserAgents(userAgent))
         }.distinct()
         var lastError: Throwable? = null
+        var hitCloudflare = false
         for (ua in uaCandidates) {
             try {
-                val req = Request.Builder()
+                val reqBuilder = Request.Builder()
                     .url(effectiveUrl)
                     .header("User-Agent", ua)
                     .header("Accept", "application/json, text/plain, */*")
-                    .build()
-                val text = client.newCall(req).execute().use { resp ->
+                if (hasClearanceOnUrl && !verifiedUa.isNullOrBlank() && ua == verifiedUa) {
+                    CloudflareWebViewBridge.buildSecChUa(ua).forEach { (hk, hv) ->
+                        reqBuilder.header(hk, hv)
+                    }
+                    reqBuilder.header("Accept-Language", "en-US,en;q=0.9")
+                }
+                val text = client.newCall(reqBuilder.build()).execute().use { resp ->
                     val isCfChallenge = StalkerCookieJar.isCloudflareChallengeResponse(
                         code = resp.code,
                         serverHeader = resp.header("Server"),
@@ -148,7 +166,10 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     )
                     val bodyText = resp.body?.string().orEmpty().removePrefix("\uFEFF").trim()
                     val isCfBody = StalkerCookieJar.isCloudflareChallengeHtml(bodyText)
-                    if (isCfChallenge || isCfBody) jar?.markCloudflareHost(effectiveUrl)
+                    if (isCfChallenge || isCfBody) {
+                        hitCloudflare = true
+                        jar?.markCloudflareHost(effectiveUrl)
+                    }
                     if (!resp.isSuccessful) {
                         val prefix = if (isCfChallenge || isCfBody) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
                         throw IOException(prefix)
@@ -158,9 +179,12 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 if (text.isNotEmpty() && !looksLikeHtml(text)) {
                     return@withContext text
                 }
+                if (StalkerCookieJar.isCloudflareChallengeHtml(text)) {
+                    hitCloudflare = true
+                    jar?.markCloudflareHost(effectiveUrl)
+                }
                 lastError = IllegalStateException(
-                    if (StalkerCookieJar.isCloudflareChallengeHtml(text)) {
-                        jar?.markCloudflareHost(effectiveUrl)
+                    if (hitCloudflare) {
                         "Server blocked by Cloudflare protection"
                     } else if (text.isEmpty()) {
                         "Empty response from server"
@@ -168,6 +192,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                         "Server returned HTML instead of API JSON"
                     }
                 )
+                if (hitCloudflare) break
             } catch (e: UnknownHostException) {
                 throw e
             } catch (e: SSLException) {
@@ -177,7 +202,11 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             } catch (e: Throwable) {
                 lastError = e
                 val msg = e.message.orEmpty()
-                if (msg.startsWith("HTTP 429") || msg.startsWith("Cloudflare HTTP 403") || msg.startsWith("Cloudflare HTTP 503")) throw e
+                if (msg.startsWith("HTTP 429")) throw e
+                if (msg.startsWith("Cloudflare HTTP 403") || msg.startsWith("Cloudflare HTTP 503")) {
+                    hitCloudflare = true
+                    break
+                }
                 val retryable = msg.startsWith("HTTP 401") ||
                     msg.startsWith("HTTP 403") ||
                     msg.startsWith("HTTP 406")
@@ -186,7 +215,255 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 }
             }
         }
+        // Fallback through real Chromium WebView session to bypass strong Cloudflare JA3/JA4 TLS blocks!
+        if (hitCloudflare) {
+            val wv = CloudflareWebViewBridge.fetchText(
+                url = effectiveUrl,
+                accept = "application/json, text/plain, */*",
+                timeoutMs = 22_000L,
+                autoVerifyIfNeeded = true,
+            )
+            if (wv != null && wv.statusCode in 200..299 && !wv.isCloudflareChallenge) {
+                val cleaned = wv.bodyText.removePrefix("\uFEFF").trim()
+                if (cleaned.isNotEmpty() && !looksLikeHtml(cleaned)) {
+                    return@withContext cleaned
+                }
+            }
+        }
         throw (lastError ?: IllegalStateException("Connection error"))
+    }
+
+    private suspend fun streamParseXtreamEndpoint(
+        url: String,
+        userAgent: String,
+        contentType: ContentType,
+        portalId: Long,
+        creds: ParsedXtreamLink,
+        liveExt: String,
+        catNames: MutableMap<String, String>,
+        favoriteIds: Set<String>,
+        addedIds: MutableSet<String>,
+        onBatch: suspend (batch: List<StreamItemEntity>, extraCats: List<CategoryEntity>) -> Unit,
+    ): Int = withContext(Dispatchers.IO) {
+        val jar = okHttpClient.cookieJar as? StalkerCookieJar
+        val effectiveUrl = if (url.startsWith("http://", true) && jar?.hasClearanceCookie(url) == true) {
+            PortalUrlHelper.toggleHttpScheme(url) ?: url
+        } else {
+            url
+        }
+        val hasClearanceOnUrl = jar?.getCookieMapFor(effectiveUrl)?.keys?.any { it.equals("cf_clearance", true) } == true
+        val verifiedUa = jar?.getVerifiedUserAgent(effectiveUrl)?.takeIf { hasClearanceOnUrl }
+        val ua = verifiedUa ?: buildUserAgents(userAgent).first()
+        val reqBuilder = Request.Builder()
+            .url(effectiveUrl)
+            .header("User-Agent", ua)
+            .header("Accept", "application/json, text/plain, */*")
+        if (hasClearanceOnUrl && !verifiedUa.isNullOrBlank()) {
+            CloudflareWebViewBridge.buildSecChUa(verifiedUa).forEach { (hk, hv) ->
+                reqBuilder.header(hk, hv)
+            }
+            reqBuilder.header("Accept-Language", "en-US,en;q=0.9")
+        }
+
+        val resp = syncClient.newCall(reqBuilder.build()).execute()
+        resp.use { r ->
+            val isCfHdr = StalkerCookieJar.isCloudflareChallengeResponse(
+                code = r.code,
+                serverHeader = r.header("Server"),
+                cfRayHeader = r.header("CF-RAY"),
+                cfMitigatedHeader = r.header("cf-mitigated"),
+            )
+            if (isCfHdr) jar?.markCloudflareHost(effectiveUrl)
+            if (!r.isSuccessful) {
+                throw IOException(if (isCfHdr) "Cloudflare HTTP ${r.code}" else "HTTP ${r.code}")
+            }
+            val body = r.body ?: throw IOException("Empty response from server")
+            val bis = java.io.BufferedInputStream(body.byteStream(), 64 * 1024)
+            bis.mark(512)
+            val peekBuf = ByteArray(256)
+            val peekLen = bis.read(peekBuf)
+            if (peekLen <= 0) return@withContext 0
+            val head = String(peekBuf, 0, peekLen, Charsets.UTF_8).removePrefix("\uFEFF").trimStart()
+            bis.reset()
+            if (looksLikeHtml(head)) {
+                val isCfBody = StalkerCookieJar.isCloudflareChallengeHtml(head)
+                if (isCfBody) jar?.markCloudflareHost(effectiveUrl)
+                throw IOException(if (isCfBody) "Cloudflare check required" else "Server returned HTML instead of API JSON")
+            }
+            val reader = JsonReader(java.io.InputStreamReader(bis, Charsets.UTF_8))
+            reader.isLenient = true
+            streamReadJsonArray(
+                reader = reader,
+                contentType = contentType,
+                portalId = portalId,
+                creds = creds,
+                liveExt = liveExt,
+                catNames = catNames,
+                favoriteIds = favoriteIds,
+                addedIds = addedIds,
+                onBatch = onBatch,
+            )
+        }
+    }
+
+    private suspend fun streamReadJsonArray(
+        reader: JsonReader,
+        contentType: ContentType,
+        portalId: Long,
+        creds: ParsedXtreamLink,
+        liveExt: String,
+        catNames: MutableMap<String, String>,
+        favoriteIds: Set<String>,
+        addedIds: MutableSet<String>,
+        onBatch: suspend (batch: List<StreamItemEntity>, extraCats: List<CategoryEntity>) -> Unit,
+    ): Int {
+        if (reader.peek() != JsonToken.BEGIN_ARRAY) return 0
+        val batch = ArrayList<StreamItemEntity>(2000)
+        val extraCats = ArrayList<CategoryEntity>(64)
+        var total = 0
+        val encodedUser = encodePathSegment(creds.username)
+        val encodedPass = encodePathSegment(creds.password)
+
+        fun JsonReader.nextSafeString(): String = when (peek()) {
+            JsonToken.NULL -> { nextNull(); "" }
+            JsonToken.BOOLEAN -> nextBoolean().toString()
+            JsonToken.NUMBER -> nextString()
+            JsonToken.STRING -> nextString()
+            else -> { skipValue(); "" }
+        }
+
+        reader.beginArray()
+        while (reader.hasNext()) {
+            if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                reader.skipValue()
+                continue
+            }
+            var id = ""
+            var name = ""
+            var catId = "0"
+            var catNameFromItem = ""
+            var icon = ""
+            var epgId = ""
+            var num = 0
+            var tvArchive = 0
+            var tvArchiveDur = 0
+            var ext = "mp4"
+            var ratingStr = ""
+            var rating5 = 0.0
+            var addedLong = 0L
+            var plot = ""
+            var genre = ""
+            var cast = ""
+            var director = ""
+            var releaseDate = ""
+
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "stream_id" -> if (contentType != ContentType.SERIES) id = reader.nextSafeString().trim() else reader.skipValue()
+                    "series_id" -> if (contentType == ContentType.SERIES) id = reader.nextSafeString().trim() else reader.skipValue()
+                    "name" -> name = reader.nextSafeString()
+                    "category_id" -> catId = reader.nextSafeString().trim().ifBlank { "0" }
+                    "category_name" -> catNameFromItem = reader.nextSafeString().takeUnless { it.equals("null", true) }.orEmpty()
+                    "stream_icon" -> if (contentType != ContentType.SERIES) icon = reader.nextSafeString().takeUnless { it == "null" }.orEmpty() else reader.skipValue()
+                    "cover" -> if (contentType == ContentType.SERIES) icon = reader.nextSafeString().takeUnless { it == "null" }.orEmpty() else reader.skipValue()
+                    "epg_channel_id" -> epgId = reader.nextSafeString().takeUnless { it == "null" }.orEmpty()
+                    "num" -> num = reader.nextSafeString().toIntOrNull() ?: 0
+                    "tv_archive" -> tvArchive = reader.nextSafeString().toIntOrNull() ?: 0
+                    "tv_archive_duration" -> tvArchiveDur = reader.nextSafeString().toIntOrNull() ?: 0
+                    "container_extension" -> ext = reader.nextSafeString().takeUnless { it.isBlank() || it == "null" } ?: "mp4"
+                    "rating" -> ratingStr = reader.nextSafeString()
+                    "rating_5based" -> rating5 = reader.nextSafeString().toDoubleOrNull() ?: 0.0
+                    "added", "last_modified" -> addedLong = reader.nextSafeString().toLongOrNull() ?: 0L
+                    "plot" -> plot = reader.nextSafeString().takeUnless { it == "null" }.orEmpty()
+                    "genre" -> genre = reader.nextSafeString().takeUnless { it == "null" }.orEmpty()
+                    "cast" -> cast = reader.nextSafeString().takeUnless { it == "null" }.orEmpty()
+                    "director" -> director = reader.nextSafeString().takeUnless { it == "null" }.orEmpty()
+                    "releaseDate" -> releaseDate = reader.nextSafeString().takeUnless { it == "null" }.orEmpty().take(4)
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+
+            if (id.isBlank() || !addedIds.add(id)) continue
+            val resolvedCatName = catNames[catId] ?: run {
+                val defaultLabel = when (contentType) {
+                    ContentType.LIVE -> if (catId == "0") "General" else "Live #$catId"
+                    ContentType.MOVIE -> if (catId == "0") "Movies" else "Movies #$catId"
+                    ContentType.SERIES -> if (catId == "0") "Series" else "Series #$catId"
+                }
+                val newName = catNameFromItem.ifBlank { defaultLabel }
+                catNames[catId] = newName
+                extraCats += CategoryEntity(
+                    portalId = portalId,
+                    remoteId = catId,
+                    name = newName,
+                    contentType = contentType,
+                )
+                newName
+            }
+
+            val item = when (contentType) {
+                ContentType.LIVE -> StreamItemEntity(
+                    portalId = portalId,
+                    remoteId = id,
+                    contentType = ContentType.LIVE,
+                    title = name.ifBlank { "Channel" },
+                    categoryId = catId,
+                    categoryName = resolvedCatName,
+                    logoUrl = icon,
+                    streamUrl = "${creds.serverUrl}/live/$encodedUser/$encodedPass/$id.$liveExt",
+                    epgChannelId = epgId.ifBlank { id },
+                    channelNumber = if (num > 0) num else addedIds.size,
+                    hasCatchup = tvArchive == 1,
+                    catchupDays = tvArchiveDur,
+                    isFavorite = id in favoriteIds,
+                )
+                ContentType.MOVIE -> StreamItemEntity(
+                    portalId = portalId,
+                    remoteId = id,
+                    contentType = ContentType.MOVIE,
+                    title = name.ifBlank { "Movie" },
+                    categoryId = catId,
+                    categoryName = resolvedCatName,
+                    logoUrl = icon,
+                    streamUrl = "${creds.serverUrl}/movie/$encodedUser/$encodedPass/$id.$ext",
+                    containerExtension = ext,
+                    rating = parseRating(ratingStr, rating5),
+                    addedAt = addedLong,
+                    isFavorite = id in favoriteIds,
+                )
+                ContentType.SERIES -> StreamItemEntity(
+                    portalId = portalId,
+                    remoteId = id,
+                    contentType = ContentType.SERIES,
+                    title = name.ifBlank { "Series" },
+                    categoryId = catId,
+                    categoryName = resolvedCatName,
+                    logoUrl = icon,
+                    plot = plot,
+                    genre = genre,
+                    cast = cast,
+                    director = director,
+                    year = releaseDate,
+                    rating = parseRating(ratingStr, rating5),
+                    addedAt = addedLong,
+                    isFavorite = id in favoriteIds,
+                )
+            }
+            batch += item
+            total++
+            if (batch.size >= 2000) {
+                val catsCopy = if (extraCats.isNotEmpty()) extraCats.toList().also { extraCats.clear() } else emptyList()
+                onBatch(batch.toList(), catsCopy)
+                batch.clear()
+            }
+        }
+        reader.endArray()
+        if (batch.isNotEmpty() || extraCats.isNotEmpty()) {
+            onBatch(batch.toList(), extraCats.toList())
+        }
+        return total
     }
 
     private fun looksLikeHtml(text: String): Boolean {
@@ -413,6 +690,14 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             streams: List<StreamItemEntity>,
             extraCategories: List<CategoryEntity>,
         ) -> Unit = { _, _, _ -> },
+        onSectionBegin: suspend (type: ContentType) -> Unit = {},
+        onSectionBatch: suspend (
+            type: ContentType,
+            batch: List<StreamItemEntity>,
+            extraCategories: List<CategoryEntity>,
+            runningCount: Int,
+        ) -> Unit = { _, _, _, _ -> },
+        onSectionFinish: suspend (type: ContentType, totalCount: Int) -> Unit = { _, _ -> },
     ): XtreamSyncResult {
         val initialCreds = resolveCredentials(portal)
         val serverCandidates = buildList {
@@ -440,6 +725,10 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 lastError = e
             } catch (e: Throwable) {
                 lastError = e
+                val msg = e.message.orEmpty()
+                if (msg.contains("Cloudflare", true)) {
+                    throw e
+                }
                 val fallback = trySyncViaGetPhp(
                     creds = testCreds,
                     portalId = portal.id,
@@ -450,10 +739,13 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                 )
                 if (fallback != null) {
                     onAccountAndCategoriesReady(fallback.accountInfo, fallback.resolvedServerUrl, fallback.categories)
-                    onStreamsSectionReady(ContentType.LIVE, fallback.streams.filter { it.contentType == ContentType.LIVE }, emptyList())
-                    onStreamsSectionReady(ContentType.MOVIE, fallback.streams.filter { it.contentType == ContentType.MOVIE }, emptyList())
-                    onStreamsSectionReady(ContentType.SERIES, fallback.streams.filter { it.contentType == ContentType.SERIES }, emptyList())
-                    return fallback
+                    val l = fallback.streams.filter { it.contentType == ContentType.LIVE }
+                    val m = fallback.streams.filter { it.contentType == ContentType.MOVIE }
+                    val s = fallback.streams.filter { it.contentType == ContentType.SERIES }
+                    onStreamsSectionReady(ContentType.LIVE, l, emptyList())
+                    onStreamsSectionReady(ContentType.MOVIE, m, emptyList())
+                    onStreamsSectionReady(ContentType.SERIES, s, emptyList())
+                    return fallback.copy(liveCount = l.size, movieCount = m.size, seriesCount = s.size)
                 }
                 break
             }
@@ -515,125 +807,151 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
             preferredLiveExt = liveExt,
         )
 
-        // PHASE 1: Fetch ALL 3 category lists IN PARALLEL and publish IMMEDIATELY (~0.5–1.5s)
-        val (liveCatPair, vodCatPair, seriesCatPair) = coroutineScope {
-            val liveCatDef = async {
-                runCatching {
-                    getBody(apiUrl(creds, "get_live_categories"), userAgent, client = probeClient)
-                }.map { parseXtreamCategories(it, portal.id, ContentType.LIVE, "General") }
-                    .getOrDefault(linkedMapOf<String, String>() to emptyList())
+        val isCfHost = (okHttpClient.cookieJar as? StalkerCookieJar)?.isCloudflareHost(creds.serverUrl) == true
+
+        // PHASE 1: Fetch ALL 3 category lists (sequentially on Cloudflare hosts to avoid HTTP 429)
+        val (liveCatPair, vodCatPair, seriesCatPair) = if (isCfHost) {
+            val l = runCatching { getBody(apiUrl(creds, "get_live_categories"), userAgent, client = probeClient) }
+                .map { parseXtreamCategories(it, portal.id, ContentType.LIVE, "General") }
+                .getOrDefault(linkedMapOf<String, String>() to emptyList())
+            val v = runCatching { getBody(apiUrl(creds, "get_vod_categories"), userAgent, client = probeClient) }
+                .map { parseXtreamCategories(it, portal.id, ContentType.MOVIE, "Movies") }
+                .getOrDefault(linkedMapOf<String, String>() to emptyList())
+            val s = runCatching { getBody(apiUrl(creds, "get_series_categories"), userAgent, client = probeClient) }
+                .map { parseXtreamCategories(it, portal.id, ContentType.SERIES, "Series") }
+                .getOrDefault(linkedMapOf<String, String>() to emptyList())
+            Triple(l, v, s)
+        } else {
+            coroutineScope {
+                val liveCatDef = async {
+                    runCatching {
+                        getBody(apiUrl(creds, "get_live_categories"), userAgent, client = probeClient)
+                    }.map { parseXtreamCategories(it, portal.id, ContentType.LIVE, "General") }
+                        .getOrDefault(linkedMapOf<String, String>() to emptyList())
+                }
+                val vodCatDef = async {
+                    runCatching {
+                        getBody(apiUrl(creds, "get_vod_categories"), userAgent, client = probeClient)
+                    }.map { parseXtreamCategories(it, portal.id, ContentType.MOVIE, "Movies") }
+                        .getOrDefault(linkedMapOf<String, String>() to emptyList())
+                }
+                val seriesCatDef = async {
+                    runCatching {
+                        getBody(apiUrl(creds, "get_series_categories"), userAgent, client = probeClient)
+                    }.map { parseXtreamCategories(it, portal.id, ContentType.SERIES, "Series") }
+                        .getOrDefault(linkedMapOf<String, String>() to emptyList())
+                }
+                Triple(liveCatDef.await(), vodCatDef.await(), seriesCatDef.await())
             }
-            val vodCatDef = async {
-                runCatching {
-                    getBody(apiUrl(creds, "get_vod_categories"), userAgent, client = probeClient)
-                }.map { parseXtreamCategories(it, portal.id, ContentType.MOVIE, "Movies") }
-                    .getOrDefault(linkedMapOf<String, String>() to emptyList())
-            }
-            val seriesCatDef = async {
-                runCatching {
-                    getBody(apiUrl(creds, "get_series_categories"), userAgent, client = probeClient)
-                }.map { parseXtreamCategories(it, portal.id, ContentType.SERIES, "Series") }
-                    .getOrDefault(linkedMapOf<String, String>() to emptyList())
-            }
-            Triple(liveCatDef.await(), vodCatDef.await(), seriesCatDef.await())
         }
 
-        val liveCatNames = liveCatPair.first.toMutableMap()
-        val vodCatNames = vodCatPair.first.toMutableMap()
-        val seriesCatNames = seriesCatPair.first.toMutableMap()
+        val liveCatNames = java.util.concurrent.ConcurrentHashMap(liveCatPair.first)
+        val vodCatNames = java.util.concurrent.ConcurrentHashMap(vodCatPair.first)
+        val seriesCatNames = java.util.concurrent.ConcurrentHashMap(seriesCatPair.first)
         val allCategories = (liveCatPair.second + vodCatPair.second + seriesCatPair.second).toMutableList()
 
         onAccountAndCategoriesReady(accountInfo, creds.serverUrl, allCategories.toList())
 
-        // PHASE 2: Fetch Live, Movies, and Series streams IN PARALLEL and commit each section as it finishes
-        suspend fun fetchPerCategoryFallback(
-            catIds: List<String>,
+        // PHASE 2: Stream-parse Live, Movies, and Series directly into Room in 2000-row batches!
+        // Uses constant ~5MB RAM even for 50,000+ channels and 200,000+ movies/series.
+        suspend fun syncSectionStreaming(
+            type: ContentType,
             action: String,
-        ): List<JSONArray> = coroutineScope {
-            val semaphore = Semaphore(4)
-            catIds.map { catId ->
-                async {
-                    semaphore.withPermit {
+            catNames: MutableMap<String, String>,
+            favIds: Set<String>,
+        ): Int {
+            onSectionBegin(type)
+            val added = mutableSetOf<String>()
+            var runningCount = 0
+            val batchCallback: suspend (List<StreamItemEntity>, List<CategoryEntity>) -> Unit = { batch, extra ->
+                runningCount += batch.size
+                allCategories += extra
+                onSectionBatch(type, batch, extra, runningCount)
+            }
+            val streamedOk = runCatching {
+                streamParseXtreamEndpoint(
+                    url = apiUrl(creds, action),
+                    userAgent = userAgent,
+                    contentType = type,
+                    portalId = portal.id,
+                    creds = creds,
+                    liveExt = liveExt,
+                    catNames = catNames,
+                    favoriteIds = favIds,
+                    addedIds = added,
+                    onBatch = batchCallback,
+                )
+            }.isSuccess
+
+            if (!streamedOk && added.isEmpty()) {
+                // WebView fallback for strong Cloudflare JA3/JA4 block on catalog endpoint
+                runCatching {
+                    val body = getBody(apiUrl(creds, action), userAgent, client = syncClient)
+                    val reader = JsonReader(java.io.StringReader(body))
+                    reader.isLenient = true
+                    streamReadJsonArray(
+                        reader = reader,
+                        contentType = type,
+                        portalId = portal.id,
+                        creds = creds,
+                        liveExt = liveExt,
+                        catNames = catNames,
+                        favoriteIds = favIds,
+                        addedIds = added,
+                        onBatch = batchCallback,
+                    )
+                }
+            }
+            // If giant bulk endpoint is disabled by provider, skip hammering 500+ categories on CF hosts
+            // (loadCategoryOnDemand loads any tapped category instantly!).
+            if (added.isEmpty() && catNames.isNotEmpty() && !isCfHost && catNames.size <= 120) {
+                val semaphore = Semaphore(4)
+                coroutineScope {
+                    catNames.keys.toList().map { catId ->
+                        async {
+                            semaphore.withPermit {
+                                runCatching {
+                                    val enc = URLEncoder.encode(catId, "UTF-8")
+                                    getBody(apiUrl(creds, action, "&category_id=$enc"), userAgent, client = probeClient)
+                                }.getOrNull()
+                            }
+                        }
+                    }.awaitAll().filterNotNull().forEach { body ->
                         runCatching {
-                            val enc = URLEncoder.encode(catId, "UTF-8")
-                            JSONArray(getBody(apiUrl(creds, action, "&category_id=$enc"), userAgent))
-                        }.getOrNull()
+                            val reader = JsonReader(java.io.StringReader(body))
+                            reader.isLenient = true
+                            streamReadJsonArray(
+                                reader = reader,
+                                contentType = type,
+                                portalId = portal.id,
+                                creds = creds,
+                                liveExt = liveExt,
+                                catNames = catNames,
+                                favoriteIds = favIds,
+                                addedIds = added,
+                                onBatch = batchCallback,
+                            )
+                        }
                     }
                 }
-            }.awaitAll().filterNotNull()
+            }
+            onSectionFinish(type, runningCount)
+            return runningCount
         }
 
-        val (liveRes, vodRes, seriesRes) = coroutineScope {
-            val liveJob = async {
-                val sectionStreams = mutableListOf<StreamItemEntity>()
-                val extraCats = mutableListOf<CategoryEntity>()
-                val added = mutableSetOf<String>()
-                runCatching {
-                    parseXtreamLiveArray(
-                        JSONArray(getBody(apiUrl(creds, "get_live_streams"), userAgent)),
-                        portal.id, creds, liveExt, liveCatNames, favoriteLiveIds, added, sectionStreams, extraCats,
-                    )
-                }
-                if (added.isEmpty() && liveCatNames.isNotEmpty()) {
-                    fetchPerCategoryFallback(liveCatNames.keys.toList(), "get_live_streams").forEach { arr ->
-                        parseXtreamLiveArray(arr, portal.id, creds, liveExt, liveCatNames, favoriteLiveIds, added, sectionStreams, extraCats)
-                    }
-                }
-                onStreamsSectionReady(ContentType.LIVE, sectionStreams, extraCats)
-                sectionStreams to extraCats
-            }
-
-            val vodJob = async {
-                val sectionStreams = mutableListOf<StreamItemEntity>()
-                val extraCats = mutableListOf<CategoryEntity>()
-                val added = mutableSetOf<String>()
-                runCatching {
-                    parseXtreamVodArray(
-                        JSONArray(getBody(apiUrl(creds, "get_vod_streams"), userAgent)),
-                        portal.id, creds, vodCatNames, favoriteMovieIds, added, sectionStreams, extraCats,
-                    )
-                }
-                if (added.isEmpty() && vodCatNames.isNotEmpty()) {
-                    fetchPerCategoryFallback(vodCatNames.keys.toList(), "get_vod_streams").forEach { arr ->
-                        parseXtreamVodArray(arr, portal.id, creds, vodCatNames, favoriteMovieIds, added, sectionStreams, extraCats)
-                    }
-                }
-                onStreamsSectionReady(ContentType.MOVIE, sectionStreams, extraCats)
-                sectionStreams to extraCats
-            }
-
-            val seriesJob = async {
-                val sectionStreams = mutableListOf<StreamItemEntity>()
-                val extraCats = mutableListOf<CategoryEntity>()
-                val added = mutableSetOf<String>()
-                runCatching {
-                    parseXtreamSeriesArray(
-                        JSONArray(getBody(apiUrl(creds, "get_series"), userAgent)),
-                        portal.id, seriesCatNames, favoriteSeriesIds, added, sectionStreams, extraCats,
-                    )
-                }
-                if (added.isEmpty() && seriesCatNames.isNotEmpty()) {
-                    fetchPerCategoryFallback(seriesCatNames.keys.toList(), "get_series").forEach { arr ->
-                        parseXtreamSeriesArray(arr, portal.id, seriesCatNames, favoriteSeriesIds, added, sectionStreams, extraCats)
-                    }
-                }
-                onStreamsSectionReady(ContentType.SERIES, sectionStreams, extraCats)
-                sectionStreams to extraCats
-            }
-
-            Triple(liveJob.await(), vodJob.await(), seriesJob.await())
-        }
-
-        allCategories += liveRes.second
-        allCategories += vodRes.second
-        allCategories += seriesRes.second
-        val allStreams = liveRes.first + vodRes.first + seriesRes.first
+        // Run sequentially so huge 50k+ servers never spike RAM or trigger Cloudflare 429 rate-limits!
+        val liveCount = syncSectionStreaming(ContentType.LIVE, "get_live_streams", liveCatNames, favoriteLiveIds)
+        val movieCount = syncSectionStreaming(ContentType.MOVIE, "get_vod_streams", vodCatNames, favoriteMovieIds)
+        val seriesCount = syncSectionStreaming(ContentType.SERIES, "get_series", seriesCatNames, favoriteSeriesIds)
 
         return XtreamSyncResult(
             accountInfo = accountInfo,
             categories = allCategories,
-            streams = allStreams,
+            streams = emptyList(),
             resolvedServerUrl = creds.serverUrl,
+            liveCount = liveCount,
+            movieCount = movieCount,
+            seriesCount = seriesCount,
         )
     }
 

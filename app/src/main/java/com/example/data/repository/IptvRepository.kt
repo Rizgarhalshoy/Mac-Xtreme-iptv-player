@@ -200,6 +200,73 @@ class IptvRepository(
             )
         }
 
+        suspend fun beginStreamingSection(type: ContentType) {
+            dao.deleteStreamsForPortalAndType(portal.id, type)
+            stateMutex.withLock {
+                when (type) {
+                    ContentType.LIVE -> liveCount = 0
+                    ContentType.MOVIE -> movieCount = 0
+                    ContentType.SERIES -> seriesCount = 0
+                }
+            }
+        }
+
+        suspend fun appendStreamingBatch(
+            type: ContentType,
+            batch: List<StreamItemEntity>,
+            extraCats: List<CategoryEntity>,
+            runningCount: Int,
+        ) {
+            if (extraCats.isNotEmpty()) {
+                dao.insertCategories(applyLocks(extraCats))
+            }
+            if (batch.isNotEmpty()) {
+                dao.insertStreamsChunked(batch)
+            }
+            val snapshot = stateMutex.withLock {
+                when (type) {
+                    ContentType.LIVE -> liveCount = runningCount
+                    ContentType.MOVIE -> movieCount = runningCount
+                    ContentType.SERIES -> seriesCount = runningCount
+                }
+                categoriesCount += extraCats.size
+                Triple(categoriesCount, Triple(liveCount, movieCount, seriesCount), type.name)
+            }
+            onProgress(
+                snapshot.third,
+                snapshot.first,
+                snapshot.second.first,
+                snapshot.second.second,
+                snapshot.second.third,
+            )
+        }
+
+        suspend fun finishStreamingSection(type: ContentType, totalCount: Int) {
+            val snapshot = stateMutex.withLock {
+                when (type) {
+                    ContentType.LIVE -> liveCount = totalCount
+                    ContentType.MOVIE -> movieCount = totalCount
+                    ContentType.SERIES -> seriesCount = totalCount
+                }
+                val nextPortal = updatedPortal.copy(
+                    liveCount = liveCount,
+                    movieCount = movieCount,
+                    seriesCount = seriesCount,
+                    lastSyncedAt = System.currentTimeMillis(),
+                )
+                updatedPortal = nextPortal
+                dao.updatePortal(nextPortal)
+                Triple(categoriesCount, Triple(liveCount, movieCount, seriesCount), type.name)
+            }
+            onProgress(
+                snapshot.third,
+                snapshot.first,
+                snapshot.second.first,
+                snapshot.second.second,
+                snapshot.second.third,
+            )
+        }
+
         when (updatedPortal.type) {
             PortalType.XTREAM -> {
                 val res = xtreamClient.syncCatalog(
@@ -228,11 +295,20 @@ class IptvRepository(
                     onStreamsSectionReady = { type, sectionStreams, extraCats ->
                         commitSection(type, sectionStreams, extraCats)
                     },
+                    onSectionBegin = { type ->
+                        beginStreamingSection(type)
+                    },
+                    onSectionBatch = { type, batch, extraCats, runningCount ->
+                        appendStreamingBatch(type, batch, extraCats, runningCount)
+                    },
+                    onSectionFinish = { type, totalCount ->
+                        finishStreamingSection(type, totalCount)
+                    },
                 )
                 categoriesCount = res.categories.size
-                liveCount = res.streams.count { it.contentType == ContentType.LIVE }
-                movieCount = res.streams.count { it.contentType == ContentType.MOVIE }
-                seriesCount = res.streams.count { it.contentType == ContentType.SERIES }
+                liveCount = res.liveCount
+                movieCount = res.movieCount
+                seriesCount = res.seriesCount
                 val resolvedUrl = res.resolvedServerUrl.ifBlank { updatedPortal.serverUrl }
                 updatedPortal = updatedPortal.copy(
                     serverUrl = resolvedUrl,
@@ -277,11 +353,20 @@ class IptvRepository(
                     onStreamsSectionReady = { type, sectionStreams, extraCats ->
                         commitSection(type, sectionStreams, extraCats)
                     },
+                    onSectionBegin = { type ->
+                        beginStreamingSection(type)
+                    },
+                    onSectionBatch = { type, batch, extraCats, runningCount ->
+                        appendStreamingBatch(type, batch, extraCats, runningCount)
+                    },
+                    onSectionFinish = { type, totalCount ->
+                        finishStreamingSection(type, totalCount)
+                    },
                 )
                 categoriesCount = res.categories.size
-                liveCount = res.streams.count { it.contentType == ContentType.LIVE }
-                movieCount = res.streams.count { it.contentType == ContentType.MOVIE }
-                seriesCount = res.streams.count { it.contentType == ContentType.SERIES }
+                liveCount = res.liveCount
+                movieCount = res.movieCount
+                seriesCount = res.seriesCount
                 val workingOrigin = PortalUrlHelper.extractOrigin(res.workingEndpoint)
                 val nextUrl = if (!workingOrigin.isNullOrBlank() &&
                     !updatedPortal.serverUrl.startsWith(workingOrigin, ignoreCase = true)

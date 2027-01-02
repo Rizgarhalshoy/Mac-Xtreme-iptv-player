@@ -204,6 +204,7 @@ fun PlayerScreen(
     }
     var hasAutoOpenedCfDialog by remember(request.streamItemId) { mutableStateOf(false) }
     var pendingCfErrorText by remember(request.streamItemId) { mutableStateOf<String?>(null) }
+    var cfErrorFromStreamHost by remember(request.streamItemId) { mutableStateOf(false) }
     var freshSessionHeaders by remember(request.streamUrl, request.refreshNonce) {
         mutableStateOf(request.headers)
     }
@@ -317,10 +318,11 @@ fun PlayerScreen(
             msg.contains("blocked by Cloudflare", ignoreCase = true)
     }
 
-    fun startSilentCfVerify(errText: String) {
+    fun startSilentCfVerify(errText: String, fromStreamHost: Boolean = false) {
         hasAttemptedSilentCfVerify = true
         isRunningSilentCfVerify = true
         pendingCfErrorText = errText
+        cfErrorFromStreamHost = fromStreamHost
         playbackError = null
         isBuffering = true
         hasRenderedVideoFrame = false
@@ -375,12 +377,12 @@ fun PlayerScreen(
 
         // Run silent offscreen WebView verification ONLY on genuine Cloudflare browser/JS challenges
         // (NEVER on HTTP 520-526 origin server errors, which only return blank/error pages!)
+        val hitFromProxyStream = isProxied && localStreamProxy?.lastHitCloudflare == true
         val isGenuineCloudflareChallenge = !isOrigin52xError(detailedMessage) && (
-            (isProxied && localStreamProxy?.lastHitCloudflare == true) ||
-                isGenuineCloudflareMsg(detailedMessage)
+            hitFromProxyStream || isGenuineCloudflareMsg(detailedMessage)
             )
         if (isGenuineCloudflareChallenge && stalkerCookieJar != null && !hasAttemptedSilentCfVerify && !isRunningSilentCfVerify) {
-            startSilentCfVerify(detailedMessage)
+            startSilentCfVerify(detailedMessage, fromStreamHost = hitFromProxyStream)
             return
         }
 
@@ -1338,18 +1340,32 @@ fun PlayerScreen(
 
         if (isRunningSilentCfVerify && stalkerCookieJar != null) {
             val streamOrigin = PortalUrlHelper.extractOrigin(activeStreamUrl)
-            val resolvedVerifyTarget = portalVerifyUrl?.takeIf { it.isNotBlank() }
-                ?: streamOrigin?.let { "$it/" }
-                ?: activeStreamUrl
+            val portalBase = portalVerifyUrl?.takeIf { it.isNotBlank() }
+            val portalDomain = portalBase?.let { StalkerCookieJar.registrableDomain(PortalUrlHelper.extractHost(it)) }.orEmpty()
+            val streamDomain = StalkerCookieJar.registrableDomain(PortalUrlHelper.extractHost(activeStreamUrl))
+            val streamDifferentDomain = portalDomain.isNotBlank() && streamDomain.isNotBlank() &&
+                !streamDomain.equals(portalDomain, ignoreCase = true)
+            val resolvedVerifyTarget = when {
+                cfErrorFromStreamHost && streamDifferentDomain && !streamOrigin.isNullOrBlank() -> "$streamOrigin/"
+                !portalBase.isNullOrBlank() -> portalBase
+                !streamOrigin.isNullOrBlank() -> "$streamOrigin/"
+                else -> activeStreamUrl
+            }
+            val verifyAgeMs = stalkerCookieJar.getVerificationAgeMs(resolvedVerifyTarget)
+            val explicitCfRejection = pendingCfErrorText?.let {
+                isGenuineCloudflareMsg(it) || it.contains("403") || it.contains("503")
+            } == true
+            val shouldForceFresh = explicitCfRejection || verifyAgeMs == null || verifyAgeMs > 120_000L
             SilentCloudflareAutoVerify(
                 targetUrl = resolvedVerifyTarget,
                 alternateStreamUrl = activeStreamUrl,
                 cookieJar = stalkerCookieJar,
-                forceFreshClearance = true,
+                forceFreshClearance = shouldForceFresh,
                 onResult = { succeeded, needsInteractive ->
                     isRunningSilentCfVerify = false
                     if (succeeded) {
                         pendingCfErrorText = null
+                        cfErrorFromStreamHost = false
                         playbackError = null
                         lastSpecificError = null
                         localStreamProxy?.clearLastError()
@@ -1381,9 +1397,17 @@ fun PlayerScreen(
 
         if (showCloudflareVerify && stalkerCookieJar != null) {
             val streamOrigin = PortalUrlHelper.extractOrigin(activeStreamUrl)
-            val resolvedVerifyTarget = portalVerifyUrl?.takeIf { it.isNotBlank() }
-                ?: streamOrigin?.let { "$it/" }
-                ?: activeStreamUrl
+            val portalBase = portalVerifyUrl?.takeIf { it.isNotBlank() }
+            val portalDomain = portalBase?.let { StalkerCookieJar.registrableDomain(PortalUrlHelper.extractHost(it)) }.orEmpty()
+            val streamDomain = StalkerCookieJar.registrableDomain(PortalUrlHelper.extractHost(activeStreamUrl))
+            val streamDifferentDomain = portalDomain.isNotBlank() && streamDomain.isNotBlank() &&
+                !streamDomain.equals(portalDomain, ignoreCase = true)
+            val resolvedVerifyTarget = when {
+                cfErrorFromStreamHost && streamDifferentDomain && !streamOrigin.isNullOrBlank() -> "$streamOrigin/"
+                !portalBase.isNullOrBlank() -> portalBase
+                !streamOrigin.isNullOrBlank() -> "$streamOrigin/"
+                else -> activeStreamUrl
+            }
             CloudflareVerifyDialog(
                 initialUrl = resolvedVerifyTarget,
                 alternateStreamUrl = activeStreamUrl,

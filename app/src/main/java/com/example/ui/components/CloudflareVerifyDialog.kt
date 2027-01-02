@@ -101,19 +101,24 @@ fun CloudflareVerifyDialog(
         )
     }
 
-    LaunchedEffect(normalizedInitial, forceFreshClearance) {
-        if (forceFreshClearance) {
-            cookieJar.invalidateClearance(initialUrl)
-            if (!alternateStreamUrl.isNullOrBlank()) {
-                cookieJar.invalidateClearance(alternateStreamUrl)
-            }
-        }
-    }
-
     val allowedBaseDomain = remember(initialUrl, alternateStreamUrl) {
         (initialUrl.toHttpUrlOrNull()?.host ?: alternateStreamUrl?.toHttpUrlOrNull()?.host)
             ?.let(StalkerCookieJar::registrableDomain)
             .orEmpty()
+    }
+    val altSharesDomain = remember(allowedBaseDomain, alternateStreamUrl) {
+        val altHost = alternateStreamUrl?.toHttpUrlOrNull()?.host.orEmpty()
+        allowedBaseDomain.isNotBlank() && altHost.isNotBlank() &&
+            StalkerCookieJar.registrableDomain(altHost).equals(allowedBaseDomain, ignoreCase = true)
+    }
+
+    LaunchedEffect(normalizedInitial, forceFreshClearance) {
+        if (forceFreshClearance) {
+            cookieJar.invalidateClearance(initialUrl)
+            if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
+                cookieJar.invalidateClearance(alternateStreamUrl)
+            }
+        }
     }
 
     fun readMergedCookies(targetUrl: String): LinkedHashMap<String, String> {
@@ -122,7 +127,7 @@ fun CloudflareVerifyDialog(
             add(targetUrl)
             add(activeUrl)
             add(initialUrl)
-            if (!alternateStreamUrl.isNullOrBlank()) add(alternateStreamUrl)
+            if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) add(alternateStreamUrl)
             if (allowedBaseDomain.isNotBlank()) add("https://$allowedBaseDomain/")
         }.distinct()
         val mergedCookies = linkedMapOf<String, String>()
@@ -150,7 +155,9 @@ fun CloudflareVerifyDialog(
         val hasFreshClearance = !clearanceVal.isNullOrBlank() &&
             (!forceFreshClearance || initialClearance.isNullOrBlank() || clearanceVal != initialClearance)
         val combined = mergedCookies.entries.joinToString("; ") { (k, v) -> "$k=$v" }
-        val ua = runCatching { wv.settings.userAgentString }.getOrNull()
+        val ua = com.example.data.remote.CloudflareWebViewBridge.cleanWebViewUserAgent(
+            runCatching { wv.settings.userAgentString }.getOrNull()
+        )
 
         if (isManual || hasFreshClearance) {
             runCatching { cookieManager.flush() }
@@ -158,16 +165,21 @@ fun CloudflareVerifyDialog(
             if (combined.isNotBlank()) {
                 totalImported += cookieJar.importCookieString(activeUrl, combined, ua)
                 if (initialUrl != activeUrl) {
-                    cookieJar.importCookieString(initialUrl, combined, ua)
+                    val initHost = initialUrl.toHttpUrlOrNull()?.host.orEmpty()
+                    if (initHost.isNotBlank() &&
+                        StalkerCookieJar.registrableDomain(initHost).equals(allowedBaseDomain, ignoreCase = true)
+                    ) {
+                        cookieJar.importCookieString(initialUrl, combined, ua)
+                    }
                 }
-                if (!alternateStreamUrl.isNullOrBlank() && alternateStreamUrl != activeUrl) {
+                if (altSharesDomain && !alternateStreamUrl.isNullOrBlank() && alternateStreamUrl != activeUrl) {
                     cookieJar.importCookieString(alternateStreamUrl, combined, ua)
                 }
             }
             if (hasFreshClearance || !clearanceVal.isNullOrBlank()) {
                 cookieJar.markCloudflareHost(activeUrl)
                 cookieJar.markCloudflareHost(initialUrl)
-                if (!alternateStreamUrl.isNullOrBlank()) {
+                if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
                     cookieJar.markCloudflareHost(alternateStreamUrl)
                 }
             }
@@ -292,6 +304,8 @@ fun CloudflareVerifyDialog(
                                     allowContentAccess = false
                                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                     cacheMode = WebSettings.LOAD_DEFAULT
+                                    val cleanedUa = com.example.data.remote.CloudflareWebViewBridge.cleanWebViewUserAgent(userAgentString)
+                                    if (cleanedUa.isNotBlank()) userAgentString = cleanedUa
                                 }
                                 webChromeClient = object : WebChromeClient() {
                                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -446,16 +460,26 @@ fun SilentCloudflareAutoVerify(
     targetUrl: String,
     alternateStreamUrl: String? = null,
     cookieJar: StalkerCookieJar,
-    timeoutMs: Long = 10_000L,
+    timeoutMs: Long = 16_000L,
     forceFreshClearance: Boolean = true,
     onResult: (succeeded: Boolean, needsInteractive: Boolean) -> Unit,
 ) {
-    val candidateUrls = remember(targetUrl, alternateStreamUrl) {
+    val allowedBaseDomain = remember(targetUrl, alternateStreamUrl) {
+        (targetUrl.toHttpUrlOrNull()?.host ?: alternateStreamUrl?.toHttpUrlOrNull()?.host)
+            ?.let(StalkerCookieJar::registrableDomain)
+            .orEmpty()
+    }
+    val altSharesDomain = remember(allowedBaseDomain, alternateStreamUrl) {
+        val altHost = alternateStreamUrl?.toHttpUrlOrNull()?.host.orEmpty()
+        allowedBaseDomain.isNotBlank() && altHost.isNotBlank() &&
+            StalkerCookieJar.registrableDomain(altHost).equals(allowedBaseDomain, ignoreCase = true)
+    }
+    val candidateUrls = remember(targetUrl, alternateStreamUrl, altSharesDomain) {
         buildList {
             add(normalizeVerifyUrl(targetUrl, upgradeHttpToHttps = true))
             val origTarget = targetUrl.trim()
             if (origTarget.startsWith("http://", true)) add(origTarget)
-            if (!alternateStreamUrl.isNullOrBlank()) {
+            if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
                 val altHttps = normalizeVerifyUrl(alternateStreamUrl, upgradeHttpToHttps = true)
                 add(altHttps)
                 val altOrig = alternateStreamUrl.trim()
@@ -465,18 +489,13 @@ fun SilentCloudflareAutoVerify(
     }
     var candidateIdx by remember(candidateUrls) { mutableIntStateOf(0) }
     val activeVerifyUrl = candidateUrls.getOrElse(candidateIdx) { candidateUrls.first() }
-    val allowedBaseDomain = remember(targetUrl, alternateStreamUrl) {
-        (targetUrl.toHttpUrlOrNull()?.host ?: alternateStreamUrl?.toHttpUrlOrNull()?.host)
-            ?.let(StalkerCookieJar::registrableDomain)
-            .orEmpty()
-    }
     var webViewRef by remember(candidateUrls) { mutableStateOf<WebView?>(null) }
     var finished by remember(candidateUrls) { mutableStateOf(false) }
     var sawInteractiveChallenge by remember(candidateUrls) { mutableStateOf(false) }
     val oldClearance = remember(candidateUrls, forceFreshClearance) {
         if (forceFreshClearance) {
             cookieJar.getClearanceValue(targetUrl)
-                ?: alternateStreamUrl?.let(cookieJar::getClearanceValue)
+                ?: if (altSharesDomain) alternateStreamUrl?.let(cookieJar::getClearanceValue) else null
         } else {
             null
         }
@@ -489,7 +508,7 @@ fun SilentCloudflareAutoVerify(
             if (!currentUrl.isNullOrBlank()) add(currentUrl)
             addAll(candidateUrls)
             add(targetUrl)
-            if (!alternateStreamUrl.isNullOrBlank()) add(alternateStreamUrl)
+            if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) add(alternateStreamUrl)
             if (allowedBaseDomain.isNotBlank()) add("https://$allowedBaseDomain/")
         }.distinct()
         val mergedCookies = linkedMapOf<String, String>()
@@ -520,14 +539,16 @@ fun SilentCloudflareAutoVerify(
         finished = true
         runCatching { cm.flush() }
         val combined = mergedCookies.entries.joinToString("; ") { (k, v) -> "$k=$v" }
-        val ua = runCatching { wv.settings.userAgentString }.getOrNull()
+        val ua = com.example.data.remote.CloudflareWebViewBridge.cleanWebViewUserAgent(
+            runCatching { wv.settings.userAgentString }.getOrNull()
+        )
         cookieJar.importCookieString(activeVerifyUrl, combined, ua)
         cookieJar.importCookieString(targetUrl, combined, ua)
-        if (!alternateStreamUrl.isNullOrBlank()) {
+        if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
             cookieJar.importCookieString(alternateStreamUrl, combined, ua)
         }
         cookieJar.markCloudflareHost(targetUrl)
-        if (!alternateStreamUrl.isNullOrBlank()) {
+        if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
             cookieJar.markCloudflareHost(alternateStreamUrl)
         }
         onResult(true, false)
@@ -549,8 +570,11 @@ fun SilentCloudflareAutoVerify(
     LaunchedEffect(candidateUrls) {
         if (forceFreshClearance) {
             cookieJar.invalidateClearance(targetUrl)
-            if (!alternateStreamUrl.isNullOrBlank()) {
+            if (altSharesDomain && !alternateStreamUrl.isNullOrBlank()) {
                 cookieJar.invalidateClearance(alternateStreamUrl)
+            }
+            if (!oldClearance.isNullOrBlank()) {
+                delay(150L)
             }
         }
         didInvalidate = true
@@ -564,7 +588,7 @@ fun SilentCloudflareAutoVerify(
             if (tryFinishWithFreshClearance(current)) {
                 return@LaunchedEffect
             }
-            delay(650L)
+            delay(600L)
         }
         if (!finished) {
             finished = true
@@ -602,6 +626,8 @@ fun SilentCloudflareAutoVerify(
                         allowContentAccess = false
                         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         cacheMode = WebSettings.LOAD_DEFAULT
+                        val cleanedUa = com.example.data.remote.CloudflareWebViewBridge.cleanWebViewUserAgent(userAgentString)
+                        if (cleanedUa.isNotBlank()) userAgentString = cleanedUa
                     }
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(

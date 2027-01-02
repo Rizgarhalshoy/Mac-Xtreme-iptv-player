@@ -124,6 +124,8 @@ class StalkerCookieJar : CookieJar {
             if (name.isEmpty() || value.isEmpty()) continue
             val isCfCookie = isCloudflareCookieName(name)
             val isClearance = name.equals("cf_clearance", true)
+            val existingSecure = hostMap[name]?.secure == true || baseMap[name]?.secure == true
+            val shouldBeSecure = isCfCookie && (httpUrl.isHttps || existingSecure)
             val cookie = runCatching {
                 Cookie.Builder()
                     .name(name)
@@ -131,7 +133,7 @@ class StalkerCookieJar : CookieJar {
                     .domain(if (isCfCookie || name.equals("PHPSESSID", true)) baseDomain else hostKey)
                     .path("/")
                     .expiresAt(if (isClearance) cfExpiresAt else defaultExpiresAt)
-                    .apply { if (isCfCookie && httpUrl.isHttps) secure() }
+                    .apply { if (shouldBeSecure) secure() }
                     .build()
             }.getOrNull() ?: continue
 
@@ -155,9 +157,11 @@ class StalkerCookieJar : CookieJar {
             verifiedTimestamps[hostKey] = now
             verifiedTimestamps[baseDomain] = now
             if (!userAgent.isNullOrBlank()) {
-                val cleanUa = userAgent.trim()
-                verifiedUserAgents[hostKey] = cleanUa
-                verifiedUserAgents[baseDomain] = cleanUa
+                val cleanUa = CloudflareWebViewBridge.cleanWebViewUserAgent(userAgent)
+                if (cleanUa.isNotBlank()) {
+                    verifiedUserAgents[hostKey] = cleanUa
+                    verifiedUserAgents[baseDomain] = cleanUa
+                }
             }
             persistToPrefs()
         }
@@ -269,16 +273,28 @@ class StalkerCookieJar : CookieJar {
                 out[k] = v
             }
         }
-        val jarCookies = getCookieMapFor(rawUrl)
+        val effectiveCookieUrl = if (!httpUrl.isHttps && hasClearanceCookie(rawUrl)) {
+            PortalUrlHelper.toggleHttpScheme(rawUrl) ?: rawUrl
+        } else {
+            rawUrl
+        }
+        val jarCookies = getCookieMapFor(effectiveCookieUrl)
         jarCookies.forEach { (ck, cv) ->
             if (cv.isNotBlank()) mergedCookies[ck] = cv
         }
         if (mergedCookies.isNotEmpty()) {
             out["Cookie"] = mergedCookies.entries.joinToString("; ") { (ck, cv) -> "$ck=$cv" }
         }
-        if (hasClearanceCookie(rawUrl) && mergedCookies.keys.any { it.equals("cf_clearance", true) }) {
+        val hasClearanceInMerged = mergedCookies.keys.any { it.equals("cf_clearance", true) }
+        if (hasClearanceCookie(rawUrl) && hasClearanceInMerged) {
             getVerifiedUserAgent(rawUrl)?.let { ua ->
-                out["User-Agent"] = ua
+                val cleanUa = CloudflareWebViewBridge.cleanWebViewUserAgent(ua)
+                out["User-Agent"] = cleanUa
+                CloudflareWebViewBridge.buildSecChUa(cleanUa).forEach { (k, v) ->
+                    if (out.keys.none { it.equals(k, true) }) {
+                        out[k] = v
+                    }
+                }
             }
         }
         return out
@@ -286,7 +302,7 @@ class StalkerCookieJar : CookieJar {
 
     fun setVerifiedUserAgent(rawUrl: String, userAgent: String) {
         val host = rawUrl.toHttpUrlOrNull()?.host?.lowercase(Locale.US) ?: return
-        val cleanUa = userAgent.trim()
+        val cleanUa = CloudflareWebViewBridge.cleanWebViewUserAgent(userAgent)
         if (cleanUa.isEmpty()) return
         val baseDomain = registrableDomain(host)
         verifiedUserAgents[host] = cleanUa
@@ -359,10 +375,15 @@ class StalkerCookieJar : CookieJar {
     }
 
     fun hasRecentVerification(rawUrl: String): Boolean {
-        val host = rawUrl.toHttpUrlOrNull()?.host?.lowercase(Locale.US) ?: return false
+        val age = getVerificationAgeMs(rawUrl) ?: return false
+        return age < 6L * 60L * 60L * 1000L
+    }
+
+    fun getVerificationAgeMs(rawUrl: String): Long? {
+        val host = rawUrl.toHttpUrlOrNull()?.host?.lowercase(Locale.US) ?: return null
         val baseDomain = registrableDomain(host)
-        val ts = verifiedTimestamps[host] ?: verifiedTimestamps[baseDomain] ?: return false
-        return (System.currentTimeMillis() - ts) < 6L * 60L * 60L * 1000L
+        val ts = verifiedTimestamps[host] ?: verifiedTimestamps[baseDomain] ?: return null
+        return (System.currentTimeMillis() - ts).coerceAtLeast(0L)
     }
 
     fun markCloudflareHost(rawUrl: String) {

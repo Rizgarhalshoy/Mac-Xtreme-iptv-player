@@ -52,6 +52,13 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             val finalUrl: String,
             val effectiveHeaders: Map<String, String> = emptyMap(),
         ) : UpstreamResult()
+        data class BytesResp(
+            val code: Int,
+            val contentType: String,
+            val bytes: ByteArray,
+            val finalUrl: String,
+            val effectiveHeaders: Map<String, String> = emptyMap(),
+        ) : UpstreamResult()
         data class RawConn(val conn: HttpURLConnection, val stream: InputStream, val finalUrl: String) : UpstreamResult()
     }
 
@@ -321,6 +328,23 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                             out = out,
                         )
                     }
+                }
+                is UpstreamResult.BytesResp -> {
+                    streamResponseBody(
+                        targetId = id,
+                        code = upstream.code,
+                        message = if (upstream.code in 200..299) "OK" else "Error",
+                        contentType = upstream.contentType,
+                        contentLength = upstream.bytes.size.toLong(),
+                        contentRange = null,
+                        acceptRanges = null,
+                        inputStream = java.io.ByteArrayInputStream(upstream.bytes),
+                        finalUrl = upstream.finalUrl,
+                        targetHeaders = upstream.effectiveHeaders.ifEmpty { target.headers },
+                        method = method,
+                        isLikelyVod = isLikelyVod,
+                        out = out,
+                    )
                 }
                 is UpstreamResult.RawConn -> {
                     try {
@@ -704,11 +728,22 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             ?.copy(sendIdentityEncoding = false, useSessionCookies = true)
         val lavfClean = baseProfiles.firstOrNull { it.label == "ffmpeg_clean" }
             ?.copy(sendIdentityEncoding = false, useSessionCookies = false)
+        val lowerStartForHints = startUrl.lowercase(Locale.US)
+        val looksLikeStalkerUrl = lowerStartForHints.contains("/play/live.php") ||
+            lowerStartForHints.contains("/play/movie.php") ||
+            lowerStartForHints.contains("/play/series.php") ||
+            lowerStartForHints.contains("/portal.php") ||
+            lowerStartForHints.contains("/server/load.php") ||
+            baseHeaders.entries.any { it.key.equals("Cookie", true) && it.value.contains("mac=", true) }
         val verifiedUa = cookieJarRef?.getVerifiedUserAgent(startUrl)
+            ?.let(CloudflareWebViewBridge::cleanWebViewUserAgent)
+            ?.takeIf { it.isNotBlank() }
         val hasRealCfClearance = cookieJarRef?.hasClearanceCookie(startUrl) == true
         val hasVerifiedSession = hasRealCfClearance
         val browserCfH2 = if (hasRealCfClearance && !verifiedUa.isNullOrBlank()) {
-            val origin = PortalUrlHelper.extractOrigin(startUrl)
+            val origin = PortalUrlHelper.extractOrigin(
+                if (startUrl.startsWith("http://", true)) PortalUrlHelper.toggleHttpScheme(startUrl) ?: startUrl else startUrl
+            )
             val browserHeaders = linkedMapOf<String, String>(
                 "User-Agent" to verifiedUa,
                 "Accept" to "*/*",
@@ -717,7 +752,10 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 "Sec-Fetch-Mode" to "cors",
                 "Sec-Fetch-Site" to "same-origin",
             ).apply {
-                if (!origin.isNullOrBlank()) put("Referer", "$origin/c/")
+                CloudflareWebViewBridge.buildSecChUa(verifiedUa).forEach { (hk, hv) -> put(hk, hv) }
+                if (!origin.isNullOrBlank()) {
+                    put("Referer", if (looksLikeStalkerUrl) "$origin/c/" else "$origin/")
+                }
                 baseHeaders.entries.firstOrNull { it.key.equals("Cookie", true) }?.let {
                     if (it.value.isNotBlank()) put("Cookie", it.value)
                 }
@@ -885,8 +923,39 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     lastHttpResp = resp
                     lastHttpUrl = finalUrl
                     lastHttpHeaders = profile.headers
-                    // Stop immediately on Cloudflare challenge so silent auto-verify runs instead of burning tokens!
+                    // On strong Cloudflare JA3/JA4 TLS blocks, fetch HLS playlists & segments through real Chromium WebView!
                     if (hitCloudflareChallenge) {
+                        val lowerFinal = finalUrl.lowercase(Locale.US)
+                        val isHlsOrSegment = isPlaylistChild ||
+                            lowerFinal.contains(".m3u8") ||
+                            lowerFinal.contains("output=m3u8") ||
+                            lowerFinal.contains("extension=m3u8") ||
+                            lowerFinal.contains(".mpd")
+                        if (isHlsOrSegment && method == "GET") {
+                            val wvResult = runCatching {
+                                kotlinx.coroutines.runBlocking {
+                                    CloudflareWebViewBridge.fetchBytes(
+                                        url = finalUrl,
+                                        referer = profile.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value,
+                                        maxBytes = 8 * 1024 * 1024,
+                                        timeoutMs = 20_000L,
+                                    )
+                                }
+                            }.getOrNull()
+                            if (wvResult != null && wvResult.statusCode in 200..299 && !wvResult.isCloudflareChallenge && wvResult.bodyBytes != null) {
+                                resp.close()
+                                lastHttpResp?.close()
+                                lastHitCloudflareRef = false
+                                lastErrorRef.set(null)
+                                return UpstreamResult.BytesResp(
+                                    code = wvResult.statusCode,
+                                    contentType = wvResult.contentType,
+                                    bytes = wvResult.bodyBytes,
+                                    finalUrl = wvResult.finalUrl,
+                                    effectiveHeaders = profile.headers,
+                                )
+                            }
+                        }
                         return UpstreamResult.OkHttpResp(resp, finalUrl, profile.headers)
                     }
                     // Stop immediately on 429 so we never worsen a Cloudflare/server rate limit
@@ -989,10 +1058,15 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 .equals(StalkerCookieJar.registrableDomain(startHost), ignoreCase = true)
             val mergedCookies = linkedMapOf<String, String>()
 
+            val currentIsHttps = currentUrl.startsWith("https://", ignoreCase = true)
             headers.forEach { (k, v) ->
                 if (v.isBlank() || k.equals("Connection", true) || k.equals("Accept-Encoding", true)) return@forEach
                 // Drop portal-specific auth headers when hopping to a different CDN host
                 if (crossHost && (k.equals("Authorization", true) || k.equals("X-User-Agent", true))) {
+                    return@forEach
+                }
+                // Never leak HTTPS-only browser Client Hints / Sec-Fetch headers onto plain HTTP edges
+                if (!currentIsHttps && (k.startsWith("Sec-Fetch-", true) || k.startsWith("Sec-CH-UA", true))) {
                     return@forEach
                 }
                 // Never leak portal cookies/referer to an unrelated third-party CDN domain

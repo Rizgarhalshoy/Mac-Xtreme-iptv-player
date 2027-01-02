@@ -133,6 +133,14 @@ interface KurdStbDao {
     }
 
     @Transaction
+    suspend fun insertStreamsChunked(streams: List<StreamItemEntity>) {
+        if (streams.isEmpty()) return
+        streams.chunked(1000).forEach { chunk ->
+            insertStreams(chunk)
+        }
+    }
+
+    @Transaction
     suspend fun replacePortalCatalog(
         portalId: Long,
         categories: List<CategoryEntity>,

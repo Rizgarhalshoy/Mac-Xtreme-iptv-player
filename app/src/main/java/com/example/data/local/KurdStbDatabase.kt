@@ -48,7 +48,11 @@ abstract class KurdStbDatabase : RoomDatabase() {
                     context.applicationContext,
                     KurdStbDatabase::class.java,
                     "kurdstb.db",
-                ).fallbackToDestructiveMigration(dropAllTables = true).build().also { INSTANCE = it }
+                )
+                    .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

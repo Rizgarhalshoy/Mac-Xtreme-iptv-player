@@ -19,6 +19,7 @@ import com.example.data.local.PortalType
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.StreamItemEntity
 import com.example.data.local.WatchHistoryEntity
+import com.example.data.remote.CloudflareWebViewBridge
 import com.example.data.remote.EpisodeItem
 import com.example.data.remote.PortalUrlHelper
 import com.example.data.remote.VodDetailInfo
@@ -658,6 +659,16 @@ class MainViewModel(
         }
     }
 
+    private fun isGenuineCloudflareMessage(detail: String): Boolean {
+        if (detail.isBlank()) return false
+        val is52x = listOf("HTTP 520", "HTTP 521", "HTTP 522", "HTTP 523", "HTTP 524", "HTTP 525", "HTTP 526")
+            .any { detail.contains(it, ignoreCase = true) }
+        return !is52x && detail.contains("Cloudflare", ignoreCase = true)
+    }
+
+    private fun isGenuineCloudflareError(err: Throwable): Boolean =
+        isGenuineCloudflareMessage(err.message.orEmpty())
+
     fun saveAndSyncPortal(portal: PortalEntity) {
         _portalDialog.value = PortalDialogState(visible = false)
         _syncError.value = null
@@ -675,11 +686,13 @@ class MainViewModel(
             macAddress = PortalUrlHelper.normalizeMacAddress(portal.macAddress),
         )
         viewModelScope.launch {
-            runCatching {
+            var savedPortalId = normalizedPortal.id
+            val attempt = runCatching {
                 repository.savePortalAndSync(
                     portal = normalizedPortal,
                     userAgent = preferences.value.userAgent,
                     onPortalSaved = { savedId ->
+                        savedPortalId = savedId
                         viewModelScope.launch {
                             prefsRepo.setActivePortalId(savedId)
                             resetFilters()
@@ -691,7 +704,42 @@ class MainViewModel(
                         )
                     },
                 )
-            }.onSuccess { summary ->
+            }
+            val finalResult = if (
+                attempt.isFailure &&
+                normalizedPortal.type != PortalType.M3U_FILE &&
+                isGenuineCloudflareError(attempt.exceptionOrNull()!!)
+            ) {
+                _syncStatusText.value = if (language == AppLanguage.KURDISH) {
+                    "پشکنینی خۆکاری Cloudflare..."
+                } else {
+                    "Auto-verifying Cloudflare..."
+                }
+                val verified = CloudflareWebViewBridge.ensureVerified(
+                    targetUrl = normalizedUrl,
+                    forceFreshClearance = true,
+                )
+                if (verified) {
+                    val savedPortal = repository.getPortalById(savedPortalId)
+                        ?: normalizedPortal.copy(id = savedPortalId)
+                    runCatching {
+                        repository.syncPortal(
+                            portal = savedPortal,
+                            userAgent = preferences.value.userAgent,
+                            onProgress = { stage, catCount, liveCount, movieCount, seriesCount ->
+                                _syncStatusText.value = formatSyncProgress(
+                                    language, stage, catCount, liveCount, movieCount, seriesCount
+                                )
+                            },
+                        )
+                    }
+                } else {
+                    attempt
+                }
+            } else {
+                attempt
+            }
+            finalResult.onSuccess { summary ->
                 _messages.tryEmit(strings.syncSuccess(summary.liveCount, summary.movieCount, summary.seriesCount))
                 val epgUrl = summary.epgUrlToLoad
                 if (!epgUrl.isNullOrBlank()) {
@@ -705,7 +753,7 @@ class MainViewModel(
             }.onFailure { err ->
                 val friendly = formatNetworkError(err, normalizedUrl, language)
                 _syncError.value = SyncErrorInfo(
-                    portal = normalizedPortal,
+                    portal = normalizedPortal.copy(id = savedPortalId),
                     normalizedUrl = normalizedUrl,
                     friendlyMessage = friendly,
                     rawError = "${err::class.java.simpleName}: ${err.message.orEmpty()}",
@@ -745,7 +793,7 @@ class MainViewModel(
             portal.localFileUri
         }
         viewModelScope.launch {
-            runCatching {
+            val attempt = runCatching {
                 repository.syncPortal(
                     portal = portal,
                     userAgent = preferences.value.userAgent,
@@ -755,7 +803,40 @@ class MainViewModel(
                         )
                     },
                 )
-            }.onSuccess { summary ->
+            }
+            val finalResult = if (
+                attempt.isFailure &&
+                portal.type != PortalType.M3U_FILE &&
+                isGenuineCloudflareError(attempt.exceptionOrNull()!!)
+            ) {
+                _syncStatusText.value = if (language == AppLanguage.KURDISH) {
+                    "پشکنینی خۆکاری Cloudflare..."
+                } else {
+                    "Auto-verifying Cloudflare..."
+                }
+                val verified = CloudflareWebViewBridge.ensureVerified(
+                    targetUrl = normalizedUrl,
+                    forceFreshClearance = true,
+                )
+                if (verified) {
+                    runCatching {
+                        repository.syncPortal(
+                            portal = portal,
+                            userAgent = preferences.value.userAgent,
+                            onProgress = { stage, catCount, liveCount, movieCount, seriesCount ->
+                                _syncStatusText.value = formatSyncProgress(
+                                    language, stage, catCount, liveCount, movieCount, seriesCount
+                                )
+                            },
+                        )
+                    }
+                } else {
+                    attempt
+                }
+            } else {
+                attempt
+            }
+            finalResult.onSuccess { summary ->
                 _messages.tryEmit(strings.syncSuccess(summary.liveCount, summary.movieCount, summary.seriesCount))
                 val epgUrl = summary.epgUrlToLoad
                 if (!epgUrl.isNullOrBlank()) {
@@ -908,10 +989,7 @@ class MainViewModel(
             val resolvedUrl = resolvedResult.getOrElse { err ->
                 _isResolvingStream.value = false
                 val detail = err.message?.takeIf { it.isNotBlank() }.orEmpty()
-                val isCfChallenge = detail.contains("Cloudflare", ignoreCase = true) &&
-                    listOf("HTTP 520", "HTTP 521", "HTTP 522", "HTTP 523", "HTTP 524", "HTTP 525", "HTTP 526")
-                        .none { detail.contains(it, ignoreCase = true) }
-                if (isCfChallenge && !forceExternal && !preferences.value.preferExternalPlayer) {
+                if (isGenuineCloudflareMessage(detail) && !forceExternal && !preferences.value.preferExternalPlayer) {
                     val fallbackUrl = item.streamUrl.ifBlank { portal?.serverUrl.orEmpty() }
                     val req = PlaybackRequest(
                         streamKey = "${item.contentType.name}_${item.id}",
@@ -993,8 +1071,27 @@ class MainViewModel(
                 }
                 _isResolvingStream.value = false
                 res.getOrElse { err ->
-                    val detail = err.message?.takeIf { it.isNotBlank() }
-                    _messages.tryEmit(detail?.let { "${strings.streamResolveError}: $it" } ?: strings.streamResolveError)
+                    val detail = err.message?.takeIf { it.isNotBlank() }.orEmpty()
+                    if (isGenuineCloudflareMessage(detail) && !forceExternal && !preferences.value.preferExternalPlayer) {
+                        val fallbackUrl = episode.streamUrl.ifBlank { series.streamUrl.ifBlank { portal.serverUrl } }
+                        val req = PlaybackRequest(
+                            streamKey = "EP_${series.id}_${episode.id}",
+                            streamItemId = series.id,
+                            contentType = ContentType.SERIES,
+                            title = series.title,
+                            subtitle = "${strings.seasonLabel(episode.seasonNumber)} • ${strings.episodeLabel(episode.episodeNumber)} - ${episode.title}",
+                            logoUrl = episode.imageUrl.ifBlank { series.logoUrl },
+                            streamUrl = fallbackUrl,
+                            cmd = episode.cmd,
+                            isLive = false,
+                            headers = repository.buildPlaybackHeaders(portal, preferences.value.userAgent, fallbackUrl),
+                            seriesEpisodeNumber = episode.seriesEpisodeNumber,
+                            autoVerifyCloudflare = true,
+                        )
+                        pushOrReplacePlayer(req)
+                        return@launch
+                    }
+                    _messages.tryEmit(detail.takeIf { it.isNotBlank() }?.let { "${strings.streamResolveError}: $it" } ?: strings.streamResolveError)
                     return@launch
                 }
             } else {

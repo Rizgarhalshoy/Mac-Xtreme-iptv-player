@@ -15,6 +15,7 @@ class AppContainer(application: Application) {
     val stalkerCookieJar: com.example.data.remote.StalkerCookieJar by lazy {
         com.example.data.remote.StalkerCookieJar().apply {
             attachContext(application)
+            com.example.data.remote.CloudflareWebViewBridge.init(application, this)
         }
     }
 
@@ -27,8 +28,8 @@ class AppContainer(application: Application) {
             .dispatcher(dispatcher)
             .dns(SmartDns())
             .cookieJar(stalkerCookieJar)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
