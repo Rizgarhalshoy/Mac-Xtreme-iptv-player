@@ -95,7 +95,10 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val isPlayPhpOrTokenized = lowerUrl.contains("/play/live.php") ||
             lowerUrl.contains("/play/movie.php") ||
             lowerUrl.contains("/play/series.php") ||
-            lowerUrl.contains("play_token=")
+            lowerUrl.contains("/streaming/clients_live.php") ||
+            lowerUrl.contains("/live/play/") ||
+            lowerUrl.contains("play_token=") ||
+            lowerUrl.contains("token=")
         val baseUrl = endpointCache[portal.id] ?: PortalUrlHelper.normalizeServerUrl(portal.serverUrl)
         val origin = PortalUrlHelper.extractOrigin(PortalUrlHelper.normalizeServerUrl(portal.serverUrl))
         val jar = okHttpClient.cookieJar as? StalkerCookieJar
@@ -200,13 +203,17 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             builder.header("Authorization", "Bearer $token")
         }
         client.newCall(builder.build()).execute().use { resp ->
-            val isCfResp = resp.header("Server")?.contains("cloudflare", true) == true ||
-                !resp.header("CF-RAY").isNullOrBlank() ||
-                resp.code in 520..526
-            if (isCfResp) {
+            val isCfChallenge = StalkerCookieJar.isCloudflareChallengeResponse(
+                code = resp.code,
+                serverHeader = resp.header("Server"),
+                cfRayHeader = resp.header("CF-RAY"),
+                cfMitigatedHeader = resp.header("cf-mitigated"),
+            )
+            val bodyText = resp.body?.string().orEmpty()
+            val isCfChallengeBody = StalkerCookieJar.isCloudflareChallengeHtml(bodyText)
+            if (isCfChallenge || isCfChallengeBody) {
                 jar?.markCloudflareHost(url)
             }
-            val bodyText = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val snippet = bodyText
                     .replace(Regex("<[^>]+>"), " ")
@@ -214,7 +221,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
                     .trim()
                     .take(100)
                 val suffix = if (snippet.isNotBlank() && !snippet.equals("null", true)) " ($snippet)" else ""
-                val prefix = if (isCfResp && resp.code in 520..526) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
+                val prefix = if (isCfChallenge || isCfChallengeBody) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
                 throw IOException("$prefix$suffix")
             }
             bodyText
@@ -1210,6 +1217,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         // Use %20 instead of + so strict Stalker/Ministra PHP panels parse "ffmpeg http://..." cleanly
         val encodedCmd = URLEncoder.encode(cmd.trim(), "UTF-8").replace("+", "%20")
         val queryVariants = buildList {
+            add("type=$typeParam&action=create_link&cmd=$encodedCmd&series=$seriesParam&forced_storage=0&disable_ad=0&download=0")
             add("type=$typeParam&action=create_link&cmd=$encodedCmd&series=$seriesParam&forced_storage=0&disable_ad=0")
             if (contentType == ContentType.SERIES) {
                 add("type=series&action=create_link&cmd=$encodedCmd&series=$seriesParam&forced_storage=0&disable_ad=0")
@@ -1219,7 +1227,7 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
             val cleanedOnly = PortalUrlHelper.cleanStalkerCmdUrl(cmd, origin)
             if (cleanedOnly != cmd.trim() && cleanedOnly.isNotBlank()) {
                 val encClean = URLEncoder.encode(cleanedOnly, "UTF-8").replace("+", "%20")
-                add("type=$typeParam&action=create_link&cmd=$encClean&series=$seriesParam&forced_storage=0&disable_ad=0")
+                add("type=$typeParam&action=create_link&cmd=$encClean&series=$seriesParam&forced_storage=0&disable_ad=0&download=0")
             }
         }
 

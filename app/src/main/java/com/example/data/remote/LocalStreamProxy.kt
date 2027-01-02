@@ -291,11 +291,13 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             when (upstream) {
                 is UpstreamResult.OkHttpResp -> {
                     upstream.response.use { resp ->
-                        val isCfResp = resp.header("Server")?.contains("cloudflare", true) == true ||
-                            !resp.header("CF-RAY").isNullOrBlank() ||
-                            !resp.header("cf-mitigated").isNullOrBlank() ||
-                            resp.code in 520..526
-                        if (isCfResp) {
+                        val isCfChallenge = StalkerCookieJar.isCloudflareChallengeResponse(
+                            code = resp.code,
+                            serverHeader = resp.header("Server"),
+                            cfRayHeader = resp.header("CF-RAY"),
+                            cfMitigatedHeader = resp.header("cf-mitigated"),
+                        )
+                        if (isCfChallenge) {
                             lastHitCloudflareRef = true
                             cookieJarRef?.markCloudflareHost(upstream.finalUrl)
                         }
@@ -311,6 +313,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                             finalUrl = upstream.finalUrl,
                             targetHeaders = target.headers,
                             method = method,
+                            isLikelyVod = isLikelyVod,
                             out = out,
                         )
                     }
@@ -329,6 +332,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                             finalUrl = upstream.finalUrl,
                             targetHeaders = target.headers,
                             method = method,
+                            isLikelyVod = isLikelyVod,
                             out = out,
                         )
                     } finally {
@@ -352,6 +356,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         finalUrl: String,
         targetHeaders: Map<String, String>,
         method: String,
+        isLikelyVod: Boolean,
         out: BufferedOutputStream,
     ) {
         if (code !in 200..299) {
@@ -374,15 +379,21 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     }
                 }
                 else -> {
-                    val snippet = runCatching {
+                    val rawErr = runCatching {
                         inputStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-                            .replace(Regex("<[^>]+>"), " ")
-                            .replace(Regex("\\s+"), " ")
-                            .trim()
-                            .take(120)
                     }.getOrDefault("")
+                    val isCfErrHtml = StalkerCookieJar.isCloudflareChallengeHtml(rawErr)
+                    if (isCfErrHtml) {
+                        lastHitCloudflareRef = true
+                        cookieJarRef?.markCloudflareHost(finalUrl)
+                    }
+                    val snippet = rawErr
+                        .replace(Regex("<[^>]+>"), " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(120)
                     buildString {
-                        append("HTTP $code")
+                        append(if (isCfErrHtml) "Cloudflare HTTP $code" else "HTTP $code")
                         if (host.isNotBlank()) append(" ($host)")
                         if (snippet.isNotBlank() && !snippet.equals("null", true)) append(": $snippet")
                     }
@@ -425,11 +436,7 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
         val isHtml = headLower.startsWith("<!doctype html") || headLower.startsWith("<html")
         if (isHtml) {
             val host = runCatching { finalUrl.toHttpUrlOrNull()?.host }.getOrNull().orEmpty()
-            val isCfHtml = headLower.contains("cloudflare") ||
-                headLower.contains("cf-ray") ||
-                headLower.contains("just a moment") ||
-                headLower.contains("turnstile") ||
-                headLower.contains("challenge-platform")
+            val isCfHtml = StalkerCookieJar.isCloudflareChallengeHtml(headText)
             if (isCfHtml) {
                 lastHitCloudflareRef = true
                 cookieJarRef?.markCloudflareHost(finalUrl)
@@ -474,6 +481,9 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 writeSimpleError(out, 502, "Bad Gateway", msg)
                 return
             }
+            // Valid HLS playlist received — clear stale error/CF flags!
+            lastErrorRef.set(null)
+            lastHitCloudflareRef = false
             val rewritten = rewriteHlsPlaylist(playlistText, finalUrl, targetHeaders)
             val payload = rewritten.toByteArray(Charsets.UTF_8)
             val headerStr = buildString {
@@ -511,12 +521,18 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 }
             }
         }
+        // Real video bytes are flowing — clear any stale error/CF flags!
+        lastErrorRef.set(null)
+        lastHitCloudflareRef = false
+
+        val statusLine = if (code == 206) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n"
+        val isLiveTs = !isLikelyVod && (looksBinaryTs || resolvedContentType.contains("mp2t", true))
         val headerStr = buildString {
-            append("HTTP/1.1 $code $message\r\n")
+            append(statusLine)
             append("Content-Type: $resolvedContentType\r\n")
-            if (contentLength > 0L) append("Content-Length: $contentLength\r\n")
+            if (contentLength > 0L && (!isLiveTs || code == 206)) append("Content-Length: $contentLength\r\n")
             contentRange?.let { append("Content-Range: $it\r\n") }
-            acceptRanges?.let { append("Accept-Ranges: $it\r\n") }
+            acceptRanges?.let { if (!isLiveTs) append("Accept-Ranges: $it\r\n") }
             append("Cache-Control: no-cache\r\n")
             append("Connection: close\r\n\r\n")
         }
@@ -746,12 +762,17 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
 
         val isKnownCfHost = cookieJarRef?.isCloudflareHost(startUrl) == true || hasVerifiedSession
         val lowerStart = startUrl.lowercase(Locale.US)
+        val noAuthOrXua = baseProfiles.firstOrNull { it.label == "no_auth_xua" }
+            ?.copy(sendIdentityEncoding = false, useSessionCookies = true)
         val hasStalkerCookie = baseHeaders.keys.any { it.equals("Cookie", true) }
         val isTokenizedStalkerUrl = hasStalkerCookie && (
             lowerStart.contains("/play/live.php") ||
                 lowerStart.contains("/play/movie.php") ||
                 lowerStart.contains("/play/series.php") ||
-                lowerStart.contains("play_token=")
+                lowerStart.contains("/streaming/clients_live.php") ||
+                lowerStart.contains("/live/play/") ||
+                lowerStart.contains("play_token=") ||
+                lowerStart.contains("token=")
             )
 
         // Disciplined profile sequence works on XUI.ONE, Xtream-UI, Flussonic, Ministra & Cloudflare hosts
@@ -762,11 +783,11 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 buildList {
                     if (browserCfH2 != null) add(browserCfH2)
                     if (isTokenizedStalkerUrl) {
-                        // Send authenticated MAC/session cookie FIRST so single-use play_token is never wasted!
-                        fullStb?.let(::add)
+                        // Send Cookie + UA WITHOUT Authorization/X-User-Agent FIRST so media edges never
+                        // reject/burn a single-use Stalker live play_token!
+                        noAuthOrXua?.let(::add)
                         magStb?.let(::add)
-                        if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
-                        vlcClean?.let(::add)
+                        fullStb?.let(::add)
                     } else {
                         // Honor configured / IPTVSmartersPro User-Agent first for Xtream/M3U compatibility!
                         fullStb?.let(::add)
@@ -782,14 +803,14 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     if (isKnownCfHost && isHttps && h2Browser != null && none { it.label == "h2_browser" }) {
                         add(h2Browser)
                     }
-                }.distinctBy { it.label }.take(if (isPlaylistChild) 2 else 4).ifEmpty { baseProfiles.take(3) }
+                }.distinctBy { it.label }.take(if (isPlaylistChild) 2 else if (isTokenizedStalkerUrl) 3 else 4).ifEmpty { baseProfiles.take(3) }
             } else {
                 buildList {
                     if (isHttps && browserCfH2 != null) add(browserCfH2)
                     if (isTokenizedStalkerUrl) {
+                        noAuthOrXua?.let(::add)
                         fullStb?.let(::add)
                         if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
-                        vlcClean?.let(::add)
                     } else {
                         if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
                         vlcClean?.let(::add)
@@ -826,10 +847,12 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                         sendIdentityEncoding = profile.sendIdentityEncoding,
                         useSessionCookies = profile.useSessionCookies,
                     )
-                    if (resp.header("Server")?.contains("cloudflare", true) == true ||
-                        !resp.header("CF-RAY").isNullOrBlank() ||
-                        !resp.header("cf-mitigated").isNullOrBlank() ||
-                        resp.code in 520..526
+                    if (StalkerCookieJar.isCloudflareChallengeResponse(
+                            code = resp.code,
+                            serverHeader = resp.header("Server"),
+                            cfRayHeader = resp.header("CF-RAY"),
+                            cfMitigatedHeader = resp.header("cf-mitigated"),
+                        )
                     ) {
                         lastHitCloudflareRef = true
                         cookieJarRef?.markCloudflareHost(finalUrl)
@@ -867,8 +890,8 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                 }
             }
 
-            // One final independent Java HttpURLConnection attempt on the primary URL only (skip on 429)
-            if (urlIndex == 0 && !hitRateLimit && lastHttpResp?.code !in setOf(404, 429)) {
+            // One final independent Java HttpURLConnection attempt on the primary URL only (skip on 429 & tokenized Stalker live URLs that need cookies)
+            if (urlIndex == 0 && !hitRateLimit && !isTokenizedStalkerUrl && lastHttpResp?.code !in setOf(404, 429)) {
                 val rawAttempt = runCatching {
                     openRawHttpUrlConnection(
                         startUrl = candidateUrl,

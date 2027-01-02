@@ -194,7 +194,7 @@ fun MpvPlayerSurface(
             // Streaming resilience: MPEG-TS, HLS, DASH, RTSP/TCP, RTMP, FLV, AVI, MKV, MP4, WebM, MMS, UDP
             mpv.setOptionString("cache", "yes")
             mpv.setOptionString("cache-pause", "yes")
-            mpv.setOptionString("cache-pause-wait", "1")
+            mpv.setOptionString("cache-pause-wait", "0.5")
             mpv.setOptionString("cache-on-disk", "no")
             mpv.setOptionString("demuxer-readahead-secs", readaheadSecs)
             mpv.setOptionString("demuxer-max-bytes", "$cacheBytes")
@@ -205,7 +205,7 @@ fun MpvPlayerSurface(
             mpv.setOptionString("demuxer-lavf-o", "fflags=+genpts+discardcorrupt+igndts")
             mpv.setOptionString("hls-bitrate", "max")
             mpv.setOptionString("rtsp-transport", "tcp")
-            mpv.setOptionString("network-timeout", "20")
+            mpv.setOptionString("network-timeout", "15")
             mpv.init()
             mpv.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             mpv.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
@@ -282,9 +282,14 @@ fun MpvPlayerSurface(
 
         val logObserver = object : MPVLib.LogObserver {
             override fun logMessage(prefix: String, level: Int, text: String) {
+                if (isDisposed) return
                 if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) {
                     val clean = text.trim()
-                    if (clean.isNotBlank() && !clean.contains("subtitle", ignoreCase = true)) {
+                    // Ignore subtitle & benign abort/cancel write errors triggered during channel zapping or stream replacement
+                    val isBenign = clean.contains("subtitle", ignoreCase = true) ||
+                        clean.contains("aborted", ignoreCase = true) ||
+                        clean.contains("interrupted", ignoreCase = true)
+                    if (clean.isNotBlank() && !isBenign) {
                         lastMpvLogError.value = clean.take(180)
                     }
                 }
@@ -297,6 +302,7 @@ fun MpvPlayerSurface(
                     if (isDisposed) return@post
                     when (eventId) {
                         MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
+                            lastMpvLogError.value = null
                             notifiedFrame = false
                             lastW = 0
                             lastH = 0
@@ -444,7 +450,10 @@ fun MpvPlayerSurface(
                 val isPlayPhp = lowerUrl.contains("/play/live.php") ||
                     lowerUrl.contains("/play/movie.php") ||
                     lowerUrl.contains("/play/series.php") ||
-                    lowerUrl.contains("play_token=")
+                    lowerUrl.contains("/streaming/clients_live.php") ||
+                    lowerUrl.contains("/live/play/") ||
+                    lowerUrl.contains("play_token=") ||
+                    lowerUrl.contains("token=")
                 val ua = userAgentOverride?.takeIf { it.isNotBlank() }
                     ?: headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
                     ?: "VLC/3.0.20 LibVLC/3.0.20"

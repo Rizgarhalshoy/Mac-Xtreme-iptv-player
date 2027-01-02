@@ -13,7 +13,9 @@ import java.util.concurrent.TimeUnit
 class AppContainer(application: Application) {
 
     val stalkerCookieJar: com.example.data.remote.StalkerCookieJar by lazy {
-        com.example.data.remote.StalkerCookieJar()
+        com.example.data.remote.StalkerCookieJar().apply {
+            attachContext(application)
+        }
     }
 
     val okHttpClient: OkHttpClient by lazy {

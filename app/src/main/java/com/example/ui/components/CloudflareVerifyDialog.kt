@@ -42,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -342,6 +343,152 @@ fun CloudflareVerifyDialog(
                 }
             }
         }
+    }
+}
+
+/**
+ * Silent offscreen Chromium WebView check that attempts to refresh a host's standard browser
+ * session cookies automatically (with a short timeout) before interrupting the user with a popup.
+ * Falls back to onResult(false) if an interactive challenge (e.g. checkbox) is required.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun SilentCloudflareAutoVerify(
+    targetUrl: String,
+    alternateStreamUrl: String? = null,
+    cookieJar: StalkerCookieJar,
+    timeoutMs: Long = 8_500L,
+    onResult: (succeeded: Boolean) -> Unit,
+) {
+    val verifyUrl = remember(targetUrl) { normalizeVerifyUrl(targetUrl) }
+    val allowedBaseDomain = remember(targetUrl) {
+        targetUrl.toHttpUrlOrNull()?.host?.let(StalkerCookieJar::registrableDomain).orEmpty()
+    }
+    var webViewRef by remember(verifyUrl) { mutableStateOf<WebView?>(null) }
+    var finished by remember(verifyUrl) { mutableStateOf(false) }
+
+    fun finishWithCookies(currentUrl: String?, requireClearance: Boolean): Boolean {
+        if (finished) return true
+        val wv = webViewRef ?: return false
+        val cm = CookieManager.getInstance()
+        val urlsToRead = listOfNotNull(currentUrl, verifyUrl, targetUrl, alternateStreamUrl).distinct()
+        val mergedCookies = linkedMapOf<String, String>()
+        for (u in urlsToRead) {
+            val raw = runCatching { cm.getCookie(u) }.getOrNull().orEmpty()
+            raw.split(';').forEach { part ->
+                val idx = part.indexOf('=')
+                if (idx > 0) {
+                    val k = part.substring(0, idx).trim()
+                    val v = part.substring(idx + 1).trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) mergedCookies[k] = v
+                }
+            }
+        }
+        val hasClearance = mergedCookies.keys.any { it.equals("cf_clearance", true) }
+        if (requireClearance && !hasClearance) return false
+
+        finished = true
+        runCatching { cm.flush() }
+        val combined = mergedCookies.entries.joinToString("; ") { (k, v) -> "$k=$v" }
+        val ua = runCatching { wv.settings.userAgentString }.getOrNull()
+        if (combined.isNotBlank()) {
+            cookieJar.importCookieString(verifyUrl, combined, ua)
+            if (!alternateStreamUrl.isNullOrBlank() && alternateStreamUrl != verifyUrl) {
+                cookieJar.importCookieString(alternateStreamUrl, combined, ua)
+            }
+        } else if (!ua.isNullOrBlank()) {
+            cookieJar.setVerifiedUserAgent(verifyUrl, ua)
+        }
+        onResult(true)
+        return true
+    }
+
+    LaunchedEffect(verifyUrl) {
+        val startMs = System.currentTimeMillis()
+        while (!finished && System.currentTimeMillis() - startMs < timeoutMs) {
+            delay(650L)
+            val current = webViewRef?.url ?: verifyUrl
+            if (finishWithCookies(current, requireClearance = true)) {
+                return@LaunchedEffect
+            }
+        }
+        if (!finished) {
+            finished = true
+            onResult(false)
+        }
+    }
+
+    DisposableEffect(verifyUrl) {
+        onDispose {
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .size(1.dp)
+            .alpha(0f),
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    webViewRef = this
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        cacheMode = WebSettings.LOAD_DEFAULT
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val reqUrl = request?.url?.toString().orEmpty()
+                            val host = reqUrl.toHttpUrlOrNull()?.host?.lowercase(Locale.US).orEmpty()
+                            val allowed = host.isEmpty() ||
+                                host == "challenges.cloudflare.com" ||
+                                host.endsWith(".cloudflare.com") ||
+                                (allowedBaseDomain.isNotBlank() &&
+                                    (host == allowedBaseDomain || host.endsWith(".$allowedBaseDomain")))
+                            return !allowed
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            if (finished || url.isNullOrBlank()) return
+                            val lowerTitle = view?.title.orEmpty().lowercase(Locale.US)
+                            val isChallenge = lowerTitle.contains("just a moment") ||
+                                lowerTitle.contains("checking your browser") ||
+                                lowerTitle.contains("attention required")
+                            if (!isChallenge) {
+                                // Only succeed immediately if cf_clearance exists or the page loaded past any challenge
+                                if (!finishWithCookies(url, requireClearance = true)) {
+                                    // Give JS a brief moment to settle in case redirect sets clearance cookie
+                                    val rawCookies = runCatching {
+                                        CookieManager.getInstance().getCookie(url)
+                                    }.getOrNull().orEmpty()
+                                    if (rawCookies.contains("cf_clearance=", true) || rawCookies.contains("__cf_bm=", true)) {
+                                        finishWithCookies(url, requireClearance = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    loadUrl(verifyUrl)
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
     }
 }
 

@@ -134,13 +134,17 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     .header("Accept", "application/json, text/plain, */*")
                     .build()
                 val text = client.newCall(req).execute().use { resp ->
-                    val isCfResp = resp.header("Server")?.contains("cloudflare", true) == true ||
-                        !resp.header("CF-RAY").isNullOrBlank() ||
-                        resp.code in 520..526
-                    if (isCfResp) jar?.markCloudflareHost(url)
+                    val isCfChallenge = StalkerCookieJar.isCloudflareChallengeResponse(
+                        code = resp.code,
+                        serverHeader = resp.header("Server"),
+                        cfRayHeader = resp.header("CF-RAY"),
+                        cfMitigatedHeader = resp.header("cf-mitigated"),
+                    )
                     val bodyText = resp.body?.string().orEmpty().removePrefix("\uFEFF").trim()
+                    val isCfBody = StalkerCookieJar.isCloudflareChallengeHtml(bodyText)
+                    if (isCfChallenge || isCfBody) jar?.markCloudflareHost(url)
                     if (!resp.isSuccessful) {
-                        val prefix = if (isCfResp && resp.code in 520..526) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
+                        val prefix = if (isCfChallenge || isCfBody) "Cloudflare HTTP ${resp.code}" else "HTTP ${resp.code}"
                         throw IOException(prefix)
                     }
                     bodyText
@@ -149,7 +153,7 @@ class XtreamApiClient(private val okHttpClient: OkHttpClient) {
                     return@withContext text
                 }
                 lastError = IllegalStateException(
-                    if (text.contains("cloudflare", true) || text.contains("cf-ray", true)) {
+                    if (StalkerCookieJar.isCloudflareChallengeHtml(text)) {
                         jar?.markCloudflareHost(url)
                         "Server blocked by Cloudflare protection"
                     } else if (text.isEmpty()) {

@@ -120,6 +120,7 @@ import com.example.data.remote.LocalStreamProxy
 import com.example.data.remote.PortalUrlHelper
 import com.example.data.remote.StalkerCookieJar
 import com.example.ui.components.CloudflareVerifyDialog
+import com.example.ui.components.SilentCloudflareAutoVerify
 import com.example.ui.viewmodel.PlaybackRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -212,8 +213,11 @@ fun PlayerScreen(
     var videoHeight by remember(request.streamUrl) { mutableIntStateOf(0) }
     var videoFps by remember(request.streamUrl) { mutableIntStateOf(0) }
     var behindLiveRetries by remember(request.streamUrl) { mutableIntStateOf(0) }
-    var hasAutoRefreshedStalkerLink by remember(request.streamItemId) { mutableStateOf(false) }
+    var stalkerAutoRefreshCount by remember(request.streamItemId) { mutableIntStateOf(0) }
     var showCloudflareVerify by remember { mutableStateOf(false) }
+    var isRunningSilentCfVerify by remember(request.streamItemId) { mutableStateOf(false) }
+    var hasAttemptedSilentCfVerify by remember(request.streamItemId) { mutableStateOf(false) }
+    var pendingCfErrorText by remember(request.streamItemId) { mutableStateOf<String?>(null) }
 
     val currentAttempt = recoveryAttempts.getOrElse(attemptIndex) { recoveryAttempts.first() }
     val activeStreamUrl = currentAttempt.url
@@ -312,6 +316,19 @@ fun PlayerScreen(
         }
     }
 
+    fun isTokenizedStalkerStream(): Boolean {
+        val lower = request.streamUrl.lowercase()
+        return request.cmd.isNotBlank() && (
+            request.isLive ||
+                StreamPlayerEngine.requiresCookieHeader(request.headers) ||
+                lower.contains("/play/live.php") ||
+                lower.contains("/streaming/clients_live.php") ||
+                lower.contains("/live/play/") ||
+                lower.contains("play_token=") ||
+                lower.contains("token=")
+            )
+    }
+
     fun switchToOtherEngine(reasonLabel: String) {
         val nextEngine = if (activeEngine == ActiveEngine.MPV) ActiveEngine.EXO else ActiveEngine.MPV
         hasTriedOtherEngine = true
@@ -327,6 +344,12 @@ fun PlayerScreen(
         audioTracks = emptyList()
         subtitleTracks = emptyList()
         activeEngine = nextEngine
+        // Never feed an already-burned single-use Stalker live play_token to the fallback engine!
+        if (isTokenizedStalkerStream() && onRefreshStreamLink != null && stalkerAutoRefreshCount < 2) {
+            stalkerAutoRefreshCount++
+            recoveryLabel = "$reasonLabel • token"
+            onRefreshStreamLink.invoke { _ -> }
+        }
     }
 
     fun handleEngineError(errorMessage: String) {
@@ -385,7 +408,26 @@ fun PlayerScreen(
             }
         }
 
-        // If the local proxy hit SocketException / Connection reset / EOF / HTTP 400/403/502 / Cloudflare 520-526, try engine directly!
+        // If a genuine Cloudflare challenge was hit, run silent offscreen WebView verification FIRST
+        // before showing any error popup or asking the user to verify manually!
+        val isGenuineCloudflareChallenge = (isProxied && localStreamProxy?.lastHitCloudflare == true) ||
+            detailedMessage.contains("Cloudflare", ignoreCase = true) ||
+            listOf("520", "521", "522", "523", "524", "525", "526").any { detailedMessage.contains(it) }
+        if (isGenuineCloudflareChallenge && stalkerCookieJar != null && !hasAttemptedSilentCfVerify && !isRunningSilentCfVerify) {
+            hasAttemptedSilentCfVerify = true
+            isRunningSilentCfVerify = true
+            pendingCfErrorText = detailedMessage
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = if (strings.back == "گەڕانەوە") "پشکنینی خۆکاری Cloudflare..." else "Auto-verifying Cloudflare..."
+            return
+        }
+
+        val isTokenizedStalker = isTokenizedStalkerStream()
+
+        // If the proxy hit a reset/EOF/transfer failure or HTTP 400/403/502, recover cleanly.
+        // For tokenized Stalker live streams, refresh the single-use play_token FIRST instead of replaying a dead token!
         val isResetOrProxyFailure = detailedMessage.contains("Connection reset", ignoreCase = true) ||
             detailedMessage.contains("SocketException", ignoreCase = true) ||
             detailedMessage.contains("EOFException", ignoreCase = true) ||
@@ -393,42 +435,28 @@ fun PlayerScreen(
             detailedMessage.contains("Stream entry expired", ignoreCase = true) ||
             detailedMessage.contains("Empty body", ignoreCase = true) ||
             detailedMessage.contains("Empty stream body", ignoreCase = true) ||
+            detailedMessage.contains("Failed writing received data", ignoreCase = true) ||
+            detailedMessage.contains("transfer failed", ignoreCase = true) ||
             detailedMessage.contains("HTTP 502", ignoreCase = true) ||
             detailedMessage.contains("HTTP 403", ignoreCase = true) ||
             detailedMessage.contains("HTTP 400", ignoreCase = true) ||
             detailedMessage.contains("Cloudflare", ignoreCase = true) ||
             listOf("520", "521", "522", "523", "524", "525", "526").any { detailedMessage.contains(it) }
-        if (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv && localStreamProxy != null && isResetOrProxyFailure) {
-            localStreamProxy.clearLastError()
-            bypassProxyForMpv = true
-            playbackError = null
-            isBuffering = true
-            hasRenderedVideoFrame = false
-            recoveryLabel = "Direct mpv"
-            return
-        }
-        if (activeEngine == ActiveEngine.EXO && !bypassProxyForExo && localStreamProxy != null && isResetOrProxyFailure) {
-            localStreamProxy.clearLastError()
-            bypassProxyForExo = true
-            playbackError = null
-            isBuffering = true
-            hasRenderedVideoFrame = false
-            recoveryLabel = "Direct Exo"
-            return
-        }
 
-        // Auto-refresh stale Stalker play_token/create_link once on HTTP 520-526 / 403 / 404 / 401 / 456 / 458
-        val isServerOrTokenError = listOf("520", "521", "522", "523", "524", "525", "526", "403", "404", "401", "456", "458", "token")
-            .any { detailedMessage.contains(it, ignoreCase = true) }
-        val isTokenizedStalker = request.cmd.isNotBlank() && (
-            StreamPlayerEngine.requiresCookieHeader(request.headers) ||
-                request.streamUrl.contains("play_token=", ignoreCase = true)
-            )
-        if (isTokenizedStalker && isServerOrTokenError && !hasAutoRefreshedStalkerLink && onRefreshStreamLink != null) {
-            hasAutoRefreshedStalkerLink = true
+        // Auto-refresh stale Stalker play_token/create_link (up to 2x) on live token/server/transfer errors
+        val isServerOrTokenError = isResetOrProxyFailure ||
+            listOf("404", "401", "456", "458", "token").any { detailedMessage.contains(it, ignoreCase = true) }
+        if (isTokenizedStalker && isServerOrTokenError && stalkerAutoRefreshCount < 2 && onRefreshStreamLink != null) {
+            stalkerAutoRefreshCount++
             localStreamProxy?.clearLastError()
-            bypassProxyForMpv = false
-            bypassProxyForExo = false
+            // On second refresh, try direct connection if proxy keeps failing
+            val shouldBypass = stalkerAutoRefreshCount >= 2 && isProxied
+            if (shouldBypass) {
+                if (activeEngine == ActiveEngine.MPV) bypassProxyForMpv = true else bypassProxyForExo = true
+            } else {
+                bypassProxyForMpv = false
+                bypassProxyForExo = false
+            }
             playbackError = null
             isBuffering = true
             hasRenderedVideoFrame = false
@@ -448,6 +476,25 @@ fun PlayerScreen(
             return
         }
 
+        if (activeEngine == ActiveEngine.MPV && !bypassProxyForMpv && localStreamProxy != null && isResetOrProxyFailure) {
+            localStreamProxy.clearLastError()
+            bypassProxyForMpv = true
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = "Direct mpv"
+            return
+        }
+        if (activeEngine == ActiveEngine.EXO && !bypassProxyForExo && localStreamProxy != null && isResetOrProxyFailure) {
+            localStreamProxy.clearLastError()
+            bypassProxyForExo = true
+            playbackError = null
+            isBuffering = true
+            hasRenderedVideoFrame = false
+            recoveryLabel = "Direct Exo"
+            return
+        }
+
         val nextIdx = attemptIndex + 1
         // On Stalker one-time token URLs, don't waste retries burning a dead link — switch engine fast!
         if (!isTokenizedStalker && nextIdx < recoveryAttempts.size) {
@@ -464,8 +511,10 @@ fun PlayerScreen(
             hasRenderedVideoFrame = false
             return
         }
-        // Automatically escalate to the OTHER built-in engine in AUTO mode!
-        if (engineMode == PlayerEngineMode.AUTO && !hasTriedOtherEngine) {
+        // Automatically escalate to the OTHER built-in engine on transfer/codec failures!
+        val isTransferError = detailedMessage.contains("Failed writing received data", ignoreCase = true) ||
+            detailedMessage.contains("transfer failed", ignoreCase = true)
+        if ((engineMode == PlayerEngineMode.AUTO || (isTransferError && activeEngine == ActiveEngine.MPV)) && !hasTriedOtherEngine) {
             val targetName = if (activeEngine == ActiveEngine.MPV) "ExoPlayer Pro" else "mpv HEVC"
             switchToOtherEngine("→ $targetName")
             return
@@ -792,7 +841,7 @@ fun PlayerScreen(
                         val showCfVerifyBtn = stalkerCookieJar != null && (
                             localStreamProxy?.lastHitCloudflare == true ||
                                 errText.contains("Cloudflare", true) ||
-                                listOf("520", "521", "522", "523", "524", "525", "526", "403").any { errText.contains(it) }
+                                listOf("520", "521", "522", "523", "524", "525", "526").any { errText.contains(it) }
                             )
                         if (showCfVerifyBtn) {
                             Surface(
@@ -826,7 +875,8 @@ fun PlayerScreen(
                                 recoveryLabel = null
                                 hasTriedOtherEngine = false
                                 hasTriedSwFallback = false
-                                hasAutoRefreshedStalkerLink = false
+                                stalkerAutoRefreshCount = 0
+                                hasAttemptedSilentCfVerify = false
                                 bypassProxyForMpv = false
                                 bypassProxyForExo = false
                                 attemptIndex = 0
@@ -1429,6 +1479,44 @@ fun PlayerScreen(
             }
         }
 
+        if (isRunningSilentCfVerify && stalkerCookieJar != null) {
+            val streamOrigin = PortalUrlHelper.extractOrigin(activeStreamUrl)
+            val portalVerifyUrl = if (!streamOrigin.isNullOrBlank()) "$streamOrigin/c/" else activeStreamUrl
+            SilentCloudflareAutoVerify(
+                targetUrl = portalVerifyUrl,
+                alternateStreamUrl = activeStreamUrl,
+                cookieJar = stalkerCookieJar,
+                onResult = { succeeded ->
+                    isRunningSilentCfVerify = false
+                    if (succeeded) {
+                        pendingCfErrorText = null
+                        playbackError = null
+                        lastSpecificError = null
+                        localStreamProxy?.clearLastError()
+                        hasTriedOtherEngine = false
+                        hasTriedSwFallback = false
+                        stalkerAutoRefreshCount = 0
+                        bypassProxyForMpv = false
+                        bypassProxyForExo = false
+                        attemptIndex = 0
+                        isBuffering = true
+                        recoveryLabel = if (strings.back == "گەڕانەوە") "پەخش دەست پێ دەکات..." else "Verified • Playing..."
+                        if (onRefreshStreamLink != null) {
+                            onRefreshStreamLink.invoke { ok ->
+                                if (!ok) reloadNonce++
+                            }
+                        } else {
+                            reloadNonce++
+                        }
+                    } else {
+                        isBuffering = false
+                        recoveryLabel = null
+                        playbackError = pendingCfErrorText ?: "Cloudflare check required — tap Verify Cloudflare"
+                    }
+                },
+            )
+        }
+
         if (showCloudflareVerify && stalkerCookieJar != null) {
             val streamOrigin = PortalUrlHelper.extractOrigin(activeStreamUrl)
             val portalVerifyUrl = if (!streamOrigin.isNullOrBlank()) "$streamOrigin/c/" else activeStreamUrl
@@ -1439,12 +1527,13 @@ fun PlayerScreen(
                 isKurdish = strings.back == "گەڕانەوە",
                 onVerified = {
                     showCloudflareVerify = false
+                    pendingCfErrorText = null
                     playbackError = null
                     lastSpecificError = null
                     localStreamProxy?.clearLastError()
                     hasTriedOtherEngine = false
                     hasTriedSwFallback = false
-                    hasAutoRefreshedStalkerLink = false
+                    stalkerAutoRefreshCount = 0
                     bypassProxyForMpv = false
                     bypassProxyForExo = false
                     attemptIndex = 0
