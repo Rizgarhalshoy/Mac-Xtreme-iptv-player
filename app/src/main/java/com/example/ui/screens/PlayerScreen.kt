@@ -736,12 +736,12 @@ fun PlayerScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val errText = playbackError.orEmpty()
-                        val showCfVerifyBtn = stalkerCookieJar != null &&
-                            !isOrigin52xError(errText) && (
+                        val showCfVerifyBtn = stalkerCookieJar != null && (
                             localStreamProxy?.lastHitCloudflare == true ||
-                                errText.contains("Cloudflare check required", true) ||
-                                errText.contains("Cloudflare HTTP 403", true) ||
-                                errText.contains("Cloudflare HTTP 503", true)
+                                isOrigin52xError(errText) ||
+                                errText.contains("Cloudflare", true) ||
+                                errText.contains("HTTP 403", true) ||
+                                errText.contains("HTTP 503", true)
                             )
                         if (showCfVerifyBtn) {
                             Surface(

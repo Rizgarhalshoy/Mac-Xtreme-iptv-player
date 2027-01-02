@@ -128,13 +128,17 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val useVerifiedUa = (hasClearanceForUrl || (hasClearanceForHttps && jar?.isCloudflareHost(targetUrl) == true)) &&
             !verifiedUa.isNullOrBlank()
         if (isPlayPhpOrTokenized) {
-            val streamUa = if (userAgent.isNotBlank() &&
-                !userAgent.contains("MAG200", ignoreCase = true) &&
-                !userAgent.contains("; wv)", ignoreCase = true)
-            ) {
-                userAgent
+            val cleanVerifiedUa = if ((hasClearanceForUrl || hasClearanceForHttps) && !verifiedUa.isNullOrBlank()) {
+                CloudflareWebViewBridge.cleanWebViewUserAgent(verifiedUa)
             } else {
-                "VLC/3.0.20 LibVLC/3.0.20"
+                ""
+            }
+            val streamUa = when {
+                cleanVerifiedUa.isNotBlank() -> cleanVerifiedUa
+                userAgent.isNotBlank() &&
+                    !userAgent.contains("MAG200", ignoreCase = true) &&
+                    !userAgent.contains("; wv)", ignoreCase = true) -> userAgent
+                else -> "VLC/3.0.20 LibVLC/3.0.20"
             }
             return linkedMapOf(
                 "User-Agent" to streamUa,

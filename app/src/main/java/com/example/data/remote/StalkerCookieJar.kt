@@ -37,6 +37,9 @@ class StalkerCookieJar : CookieJar {
         val appCtx = context.applicationContext
         val sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = sp
+        runCatching {
+            CookieManager.getInstance().setAcceptCookie(true)
+        }
         restoreFromPrefs(sp)
     }
 
@@ -72,7 +75,38 @@ class StalkerCookieJar : CookieJar {
                 changed = true
             }
         }
-        if (changed) persistToPrefs()
+        if (changed) {
+            mirrorCookiesToAndroidCookieManager(url, cookies)
+            persistToPrefs()
+        }
+    }
+
+    private fun mirrorCookiesToAndroidCookieManager(url: HttpUrl, cookies: List<Cookie>) {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            var shouldFlush = false
+            val origin = "${url.scheme}://${url.host}"
+            for (cookie in cookies) {
+                val lowerName = cookie.name.lowercase(Locale.US)
+                val isSessionOrCf = isCloudflareCookieName(lowerName) ||
+                    lowerName == "phpsessid" ||
+                    lowerName == "mac" ||
+                    lowerName == "token"
+                if (!isSessionOrCf) continue
+                val setCookieLine = buildString {
+                    append("${cookie.name}=${cookie.value}; Path=${cookie.path}")
+                    if (cookie.domain.isNotBlank()) append("; Domain=${cookie.domain}")
+                    if (cookie.secure) append("; Secure")
+                    if (cookie.httpOnly) append("; HttpOnly")
+                }
+                cm.setCookie(origin, setCookieLine)
+                shouldFlush = true
+            }
+            if (shouldFlush) {
+                cm.flush()
+            }
+        }
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
@@ -328,6 +362,9 @@ class StalkerCookieJar : CookieJar {
     fun getClearanceValue(rawUrl: String): String? {
         val httpUrl = rawUrl.toHttpUrlOrNull() ?: return null
         syncFromAndroidCookieManager(rawUrl)
+        if (!httpUrl.isHttps) {
+            PortalUrlHelper.toggleHttpScheme(rawUrl)?.let { syncFromAndroidCookieManager(it) }
+        }
         val host = httpUrl.host.lowercase(Locale.US)
         val baseDomain = registrableDomain(host)
         val now = System.currentTimeMillis()
