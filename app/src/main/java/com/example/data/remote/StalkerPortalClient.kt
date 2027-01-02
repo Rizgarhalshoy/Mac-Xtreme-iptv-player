@@ -128,24 +128,23 @@ class StalkerPortalClient(private val okHttpClient: OkHttpClient) {
         val useVerifiedUa = (hasClearanceForUrl || (hasClearanceForHttps && jar?.isCloudflareHost(targetUrl) == true)) &&
             !verifiedUa.isNullOrBlank()
         if (isPlayPhpOrTokenized) {
+            val streamUa = if (userAgent.isNotBlank() &&
+                !userAgent.contains("MAG200", ignoreCase = true) &&
+                !userAgent.contains("; wv)", ignoreCase = true)
+            ) {
+                userAgent
+            } else {
+                "VLC/3.0.20 LibVLC/3.0.20"
+            }
             return linkedMapOf(
-                "User-Agent" to (if (useVerifiedUa) verifiedUa!! else "VLC/3.0.20 LibVLC/3.0.20"),
+                "User-Agent" to streamUa,
                 "Accept" to "*/*",
                 "Cookie" to buildCookieHeader(
                     portal,
                     encodeMac = true,
                     targetUrl = if (hasClearanceForHttps && !hasClearanceForUrl) httpsTargetUrl else targetUrl,
                 ),
-            ).apply {
-                if (useVerifiedUa && !origin.isNullOrBlank()) {
-                    val safeOrigin = if (hasClearanceForHttps && origin.startsWith("http://", true)) {
-                        PortalUrlHelper.toggleHttpScheme(origin) ?: origin
-                    } else origin
-                    put("Referer", "$safeOrigin/c/")
-                    put("Accept-Language", "en-US,en;q=0.9")
-                    CloudflareWebViewBridge.buildSecChUa(verifiedUa).forEach { (hk, hv) -> put(hk, hv) }
-                }
-            }
+            )
         }
         val ua = if (useVerifiedUa) verifiedUa!! else userAgent.ifBlank {
             "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"

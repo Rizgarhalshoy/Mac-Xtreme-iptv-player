@@ -504,7 +504,7 @@ fun PortalsSettingsScreen(
                         FilterChip(
                             selected = true,
                             onClick = { onSelectPlayerEngine(PlayerEngineMode.EXO) },
-                            label = { Text("ExoPlayer • Media3 1.5.1", maxLines = 1) },
+                            label = { Text("ExoPlayer • Media3 1.11.2", maxLines = 1) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
                                 selectedLabelColor = MaterialTheme.colorScheme.primary,

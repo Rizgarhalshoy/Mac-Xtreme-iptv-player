@@ -810,8 +810,20 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
 
         val isKnownCfHost = cookieJarRef?.isCloudflareHost(startUrl) == true || hasVerifiedSession
         val lowerStart = startUrl.lowercase(Locale.US)
+        // Drops Authorization, X-User-Agent, and browser Client Hints for clean HTTP/1.1 /play/live.php requests
         val noAuthOrXua = baseProfiles.firstOrNull { it.label == "no_auth_xua" }
-            ?.copy(sendIdentityEncoding = false, useSessionCookies = true)
+            ?.let { p ->
+                val cleanHeaders = linkedMapOf<String, String>()
+                p.headers.forEach { (hk, hv) ->
+                    if (!hk.startsWith("Sec-CH-UA", true) &&
+                        !hk.startsWith("Sec-Fetch-", true) &&
+                        !hk.equals("Accept-Language", true)
+                    ) {
+                        cleanHeaders[hk] = hv
+                    }
+                }
+                p.copy(headers = cleanHeaders, useHttp2 = false, sendIdentityEncoding = false, useSessionCookies = true)
+            }
         val hasStalkerCookie = baseHeaders.keys.any { it.equals("Cookie", true) }
         val isTokenizedStalkerUrl = hasStalkerCookie && (
             lowerStart.contains("/play/live.php") ||
@@ -824,20 +836,21 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
             )
 
         // Disciplined profile sequence works on XUI.ONE, Xtream-UI, Flussonic, Ministra & Cloudflare hosts
-        // without triggering rate-limit bursts or burning one-time Stalker play tokens.
+        // without triggering rate-limit bursts or HTTP 520 origin rejections on /play/live.php.
         fun buildProfilesForUrl(candidateUrl: String, isPrimaryUrl: Boolean): List<RequestProfile> {
             val isHttps = candidateUrl.startsWith("https://", ignoreCase = true)
             return if (isPrimaryUrl) {
                 buildList {
-                    if (browserCfH2 != null) add(browserCfH2)
                     if (isTokenizedStalkerUrl) {
-                        // Send Cookie + UA WITHOUT Authorization/X-User-Agent FIRST so media edges never
-                        // reject/burn a single-use Stalker live play_token!
+                        // Send clean HTTP/1.1 Cookie + Player UA FIRST (NO HTTP/2, NO Sec-CH-UA*, NO Authorization/X-User-Agent)
+                        // because Stalker/XUI PHP /play/live.php origins behind Cloudflare reject browser CORS/H2 headers with HTTP 520!
                         noAuthOrXua?.let(::add)
-                        // Some Stalker/XUI origin servers behind Cloudflare throw HTTP 520 when extra cookies/headers
-                        // are present on /play/live.php — try a clean VLC request next!
+                        // Some origin servers throw HTTP 520 on oversized Cookie headers (e.g. cf_clearance + mac + session) —
+                        // try clean cookieless VLC and Lavf next!
                         vlcClean?.let(::add)
+                        lavfClean?.let(::add)
                     } else {
+                        if (browserCfH2 != null) add(browserCfH2)
                         // Honor configured / IPTVSmartersPro User-Agent first for Xtream/M3U compatibility!
                         fullStb?.let(::add)
                         vlcClean?.let(::add)
@@ -852,18 +865,19 @@ class LocalStreamProxy(baseClient: OkHttpClient) {
                     if (isKnownCfHost && isHttps && h2Browser != null && !isTokenizedStalkerUrl && none { it.label == "h2_browser" }) {
                         add(h2Browser)
                     }
-                }.distinctBy { it.label }.take(if (isPlaylistChild || isTokenizedStalkerUrl) 2 else 4).ifEmpty { baseProfiles.take(2) }
+                }.distinctBy { it.label }.take(if (isPlaylistChild) 2 else if (isTokenizedStalkerUrl) 3 else 4).ifEmpty { baseProfiles.take(2) }
             } else {
                 buildList {
-                    if (isHttps && browserCfH2 != null) add(browserCfH2)
                     if (isTokenizedStalkerUrl) {
                         noAuthOrXua?.let(::add)
+                        vlcClean?.let(::add)
                     } else {
+                        if (isHttps && browserCfH2 != null) add(browserCfH2)
                         if (isHttps && h2Browser != null && browserCfH2 == null) add(h2Browser)
                         vlcClean?.let(::add)
                         fullStb?.let(::add)
                     }
-                }.distinctBy { it.label }.take(if (isTokenizedStalkerUrl) 1 else 3).ifEmpty { baseProfiles.take(2) }
+                }.distinctBy { it.label }.take(if (isTokenizedStalkerUrl) 2 else 3).ifEmpty { baseProfiles.take(2) }
             }
         }
 

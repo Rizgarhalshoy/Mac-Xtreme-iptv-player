@@ -436,7 +436,8 @@ fun PlayerScreen(
         }
 
         val nextIdx = attemptIndex + 1
-        if (nextIdx < recoveryAttempts.size && !isOrigin52xError(detailedMessage)) {
+        val maxRetriesForThisError = if (isOrigin52xError(detailedMessage)) minOf(3, recoveryAttempts.size) else recoveryAttempts.size
+        if (nextIdx < maxRetriesForThisError) {
             val nextAttempt = recoveryAttempts[nextIdx]
             attemptIndex = nextIdx
             recoveryLabel = nextAttempt.label.ifBlank { "Retry ${nextIdx + 1}" }
@@ -617,7 +618,7 @@ fun PlayerScreen(
                 }
             },
     ) {
-        // Media3 ExoPlayer 1.5.1 Universal Video Engine
+        // Media3 ExoPlayer 1.11.2 Universal Video Engine
         val resolvedExoUrl = exoPlayableUrl
         if (resolvedExoUrl != null) {
             val proxiedAttempt = remember(currentAttempt, resolvedExoUrl, detectedFormatOverride) {
@@ -1100,10 +1101,10 @@ fun PlayerScreen(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            // Active Engine Badge (Media3 ExoPlayer 1.5.1)
+                            // Active Engine Badge (Media3 ExoPlayer 1.11.2)
                             PlayerControlPill(
                                 icon = Icons.Rounded.SwapHoriz,
-                                label = "EXO 1.5.1",
+                                label = "EXO 1.11.2",
                                 accentBorder = true,
                                 testTag = "player_engine_switch_button",
                                 onClick = { onEngineModeChanged(PlayerEngineMode.EXO) },
@@ -1257,7 +1258,7 @@ fun PlayerScreen(
             }
         }
 
-        // Audio / Subtitle Track Selector Panel (Media3 ExoPlayer 1.5.1)
+        // Audio / Subtitle Track Selector Panel (Media3 ExoPlayer 1.11.2)
         if (showTracksPanel) {
             Surface(
                 shape = RoundedCornerShape(22.dp),

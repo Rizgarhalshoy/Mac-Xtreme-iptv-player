@@ -285,8 +285,14 @@ class StalkerCookieJar : CookieJar {
         if (mergedCookies.isNotEmpty()) {
             out["Cookie"] = mergedCookies.entries.joinToString("; ") { (ck, cv) -> "$ck=$cv" }
         }
+        val lowerRaw = rawUrl.lowercase()
+        val isPlayPhpMedia = lowerRaw.contains("/play/live.php") ||
+            lowerRaw.contains("/play/movie.php") ||
+            lowerRaw.contains("/play/series.php") ||
+            lowerRaw.contains("/streaming/clients_live.php") ||
+            lowerRaw.contains("play_token=")
         val hasClearanceInMerged = mergedCookies.keys.any { it.equals("cf_clearance", true) }
-        if (hasClearanceCookie(rawUrl) && hasClearanceInMerged) {
+        if (!isPlayPhpMedia && hasClearanceCookie(rawUrl) && hasClearanceInMerged) {
             getVerifiedUserAgent(rawUrl)?.let { ua ->
                 val cleanUa = CloudflareWebViewBridge.cleanWebViewUserAgent(ua)
                 out["User-Agent"] = cleanUa

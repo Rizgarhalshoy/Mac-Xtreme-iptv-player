@@ -279,22 +279,22 @@ object StreamPlayerEngine {
         }
         val verifiedJarUa = if (!isLoopback && hasCfClearance) jar?.getVerifiedUserAgent(attempt.url) else null
         val effectiveAttemptUa = verifiedJarUa?.takeIf { it.isNotBlank() } ?: attempt.userAgent
+        val isCleanUaFallback = isPlayPhpDirect &&
+            (attempt.label == "VLC Agent" || attempt.label == "FFmpeg Agent" || attempt.label == "Compat HTTP")
         val headers = when {
             isLoopback -> mapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*")
-            isPlayPhpDirect && hasCfClearance -> sanitizeHeaders(effectiveBaseHeaders, effectiveAttemptUa)
-            isPlayPhpDirect -> linkedMapOf("User-Agent" to effectiveAttemptUa, "Accept" to "*/*").apply {
-                effectiveBaseHeaders.entries.firstOrNull { it.key.equals("Cookie", true) && it.value.isNotBlank() }?.let {
-                    put("Cookie", it.value)
-                }
-                effectiveBaseHeaders.entries.firstOrNull { it.key.equals("Referer", true) && it.value.isNotBlank() }?.let {
-                    put("Referer", it.value)
+            isPlayPhpDirect -> linkedMapOf("User-Agent" to attempt.userAgent, "Accept" to "*/*").apply {
+                if (!isCleanUaFallback) {
+                    effectiveBaseHeaders.entries.firstOrNull { it.key.equals("Cookie", true) && it.value.isNotBlank() }?.let {
+                        put("Cookie", it.value)
+                    }
                 }
             }
             else -> sanitizeHeaders(effectiveBaseHeaders, effectiveAttemptUa)
         }
         val resolvedUa = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: effectiveAttemptUa
 
-        val useKeepAlivePool = !isLoopback && (
+        val useKeepAlivePool = !isLoopback && !isPlayPhpDirect && (
             hasCfClearance ||
                 attempt.formatHint == StreamFormatHint.HLS ||
                 attempt.formatHint == StreamFormatHint.DASH ||
@@ -309,8 +309,13 @@ object StreamPlayerEngine {
                 .setAllowCrossProtocolRedirects(true)
         } else {
             val exoHttpClient = okHttpClient.newBuilder()
+                .apply {
+                    if (isCleanUaFallback) {
+                        cookieJar(okhttp3.CookieJar.NO_COOKIES)
+                    }
+                }
                 .protocols(
-                    if (hasCfClearance && attempt.url.startsWith("https://", true)) {
+                    if (!isPlayPhpDirect && hasCfClearance && attempt.url.startsWith("https://", true)) {
                         listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)
                     } else {
                         listOf(Protocol.HTTP_1_1)
